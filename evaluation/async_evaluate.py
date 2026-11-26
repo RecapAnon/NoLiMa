@@ -46,7 +46,8 @@ class NoLiMa_Tester:
         log_placements_dir: str = "",
         metric: str = "EM",
         prevent_duplicate: bool = True,
-        distractor: Union[str, None] = None
+        distractor: Union[str, None] = None,
+        api_connector: Union[APIConnector, None] = None
     ) -> None:
         self.model_name = model_name
         self.model_config_path = os.path.join(model_configs_dir, model_name + ".json")
@@ -57,7 +58,7 @@ class NoLiMa_Tester:
         with open(self.model_config_path, "r") as file:
             self.model_config = json.load(file)
 
-        self.api_connector = APIConnector(
+        self.api_connector = api_connector if api_connector is not None else APIConnector(
             **self.model_config
         )
 
@@ -134,8 +135,49 @@ class NoLiMa_Tester:
         return hashlib.sha256(json.dumps(new_config, sort_keys=True).encode()).hexdigest()
         
 
-    def evaluate(self) -> None:
+    def _placements(self):
         np.random.seed(self.seed)
+        for i in tqdm(np.linspace(self.document_depth_percent_min, self.document_depth_percent_max, self.document_depth_percent_intervals)):
+            needle_depth = i / 100
+            api_output = {}
+            if "{CHAR}" in self.needle:
+                if type(self.character_set) is not list:
+                    raise ValueError("Character set not provided")
+                selected_character = str(np.random.choice(self.character_set))
+                api_output["selected_character"] = selected_character
+                needle = self.needle.replace("{CHAR}", selected_character)
+            else:
+                needle = self.needle
+
+            if "{CHAR}" in self.retrieval_question:
+                retrieval_question = self.retrieval_question.replace("{CHAR}", selected_character)
+            else:
+                retrieval_question = self.retrieval_question
+
+            placement_output = self.haystack.generate_w_needle_placement(
+                needle=needle,
+                token_count_func=self.api_connector.token_count,
+                encoding_func=self.api_connector.encode,
+                decoding_func=self.api_connector.decode,
+                context_length=self.context_length,
+                depth=needle_depth,
+                shift=self.shift,
+                static_depth=self.static_depth,
+                distractor=self.distractor
+            )
+
+            filled_template = self.task_template.format(haystack=placement_output["text"], question=retrieval_question)
+
+            api_output["placement_metadata"] = {k: v for k, v in placement_output.items() if k != "text"}
+
+            if self.log_placements:
+                placement_log_path = os.path.join(self.log_placements_dir, f"{self.eval_name}_{str(np.round(i, 3))}.txt")
+                with open(placement_log_path, "w") as file:
+                    file.write(placement_output["text"])
+
+            yield i, api_output, filled_template
+
+    def evaluate(self) -> None:
         outputs = {
             "eval_name": self.eval_name,
             "test_name": self.test_name,
@@ -182,37 +224,7 @@ class NoLiMa_Tester:
                     return
         
         async_tasks = []
-        for i in tqdm(np.linspace(self.document_depth_percent_min, self.document_depth_percent_max, self.document_depth_percent_intervals)):
-            needle_depth = i / 100
-            api_output = {}
-            if "{CHAR}" in self.needle:
-                if type(self.character_set) is not list:
-                    raise ValueError("Character set not provided")
-                selected_character = str(np.random.choice(self.character_set))
-                api_output["selected_character"] = selected_character
-                needle = self.needle.replace("{CHAR}", selected_character)
-            else:
-                needle = self.needle
-
-            if "{CHAR}" in self.retrieval_question:
-                retrieval_question = self.retrieval_question.replace("{CHAR}", selected_character)
-            else:
-                retrieval_question = self.retrieval_question
-
-            placement_output = self.haystack.generate_w_needle_placement(
-                needle=needle, 
-                token_count_func=self.api_connector.token_count,
-                encoding_func=self.api_connector.encode,
-                decoding_func=self.api_connector.decode,
-                context_length=self.context_length,
-                depth=needle_depth,
-                shift=self.shift,
-                static_depth=self.static_depth,
-                distractor=self.distractor
-            )
-
-            filled_template = self.task_template.format(haystack=placement_output["text"], question=retrieval_question)
-
+        for _, api_output, filled_template in self._placements():
             async_tasks.append(self.api_connector.generate_response(
                 system_prompt=self.system_prompt,
                 user_prompt=filled_template,
@@ -221,14 +233,7 @@ class NoLiMa_Tester:
                 top_p=self.model_config["top_p"]
             ))
 
-            api_output["placement_metadata"] = {k: v for k, v in placement_output.items() if k != "text"}
-
             outputs["results"].append(api_output)
-
-            if self.log_placements:
-                placement_log_path = os.path.join(self.log_placements_dir, f"{self.eval_name}_{str(np.round(i, 3))}.txt")
-                with open(placement_log_path, "w") as file:
-                    file.write(placement_output["text"])
 
         loop = asyncio.get_event_loop()
 
