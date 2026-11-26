@@ -1,0 +1,165 @@
+# CLIProxyAPI configuration, config-version 8. Last tested with v8.0.48.
+# Installation is externally managed; upstream release archives and platform
+# packages are supported.
+# Copy this outside the repository, replace the local API key, and authenticate
+# exactly one credential for each provider channel you intend to benchmark.
+config-version: 8
+
+server:
+  host: "127.0.0.1"
+  port: 8317
+
+management:
+  allow-remote: false
+  secret-key: ""
+  disable-control-panel: true
+  disable-auto-update-panel: true
+
+# The key the benchmark uses to reach this proxy. run_benchmark.py reads it from
+# here when CLIPROXY_API_KEY is not set.
+access:
+  api-keys:
+    - "REPLACE_WITH_A_LONG_RANDOM_LOCAL_KEY"
+
+observability:
+  logs:
+    debug: false
+  pprof:
+    enable: false
+    addr: "127.0.0.1:8316"
+
+plugins:
+  enabled: false
+  dir: "plugins"
+
+routing:
+  strategy: "fill-first"
+  session-affinity: false
+  # The benchmark runner owns transient retries. Do not make one 408/5xx response
+  # cool the sole provider credential and black out unrelated concurrent calls.
+  cooldown:
+    transient-error-cooldown-seconds: -1
+  # The benchmark runner owns retries and quota-reset waits. Keeping proxy retries
+  # disabled prevents hidden duplicate calls and credential switching.
+  retry:
+    request-retry: 0
+    max-retry-credentials: 1
+    max-retry-interval: 0
+
+quota-exceeded:
+  switch-project: false
+  switch-preview-model: false
+
+# Preserve the benchmark's system prompt instead of applying Claude Code request
+# cloaking. This is the shared default, and a credential's cloak_mode can override
+# it. Results record the default, and a run refuses to resume results saved under
+# a different one.
+upstream:
+  claude:
+    disable-claude-cloak-mode: true
+
+requests:
+  passthrough-headers: false
+  # The Codex OAuth translator normalizes an unregistered `none` effort before
+  # these rules run. Only requests carrying the runner's marker headers can
+  # restore the fixed, allow-listed NoLiMa reasoning controls. The subscription
+  # endpoint rejects output-limit fields, so this configuration intentionally
+  # does not override max_output_tokens. The Codex route builds the provider
+  # request from its own header list, so the marker headers are not sent on.
+  # passthrough-headers only controls whether the provider's response headers
+  # come back to the client. The doctor refuses a configuration whose rules
+  # would leave a marked request with another effort.
+  payload:
+    override:
+      - models:
+          - name: "nolima-codex-gpt-5.6-*"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "none"
+        params:
+          "reasoning.effort": "none"
+      - models:
+          - name: "nolima-codex-gpt-5.6-*"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "max"
+        params:
+          "reasoning.effort": "max"
+      - models:
+          - name: "nolima-codex-gpt-6-astra"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "low"
+        params:
+          "reasoning.effort": "low"
+      - models:
+          - name: "nolima-codex-gpt-6-astra"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "max"
+        params:
+          "reasoning.effort": "max"
+
+oauth:
+  # Keep OAuth state outside the repository.
+  auth-dir: "~/.cli-proxy-api"
+  providers:
+    antigravity:
+      antigravity-credits: false
+  # Unique client-visible names pin each benchmark route to one provider channel.
+  # BEGIN GENERATED NOLIMA ALIASES
+  model-alias:
+    codex:
+    - name: gpt-5.6-sol
+      alias: nolima-codex-gpt-5.6-sol
+    - name: gpt-5.6-terra
+      alias: nolima-codex-gpt-5.6-terra
+    - name: gpt-5.6-luna
+      alias: nolima-codex-gpt-5.6-luna
+    - name: gpt-6-astra
+      alias: nolima-codex-gpt-6-astra
+    claude:
+    - name: claude-fable-5
+      alias: nolima-claude-fable-5
+    - name: claude-opus-5
+      alias: nolima-claude-opus-5
+    - name: claude-haiku-4-5-20251001
+      alias: nolima-claude-haiku-4.5
+    antigravity:
+    - name: gemini-3.6-flash-high
+      alias: nolima-gemini-3.6-flash
+  # END GENERATED NOLIMA ALIASES
+
+# Optional Claude API-key route, used with --route api. Give each cloak choice its
+# own key, because CLIProxyAPI reads the cloak setting from the first group holding
+# a key. Each key needs a model entry for the alias plus -api.
+# api-keys:
+#   claude:
+#     - name: claude-plain
+#       prefix: claude-plain
+#       request-retry: 0
+#       models:
+#         - name: claude-haiku-4-5-20251001
+#           alias: nolima-claude-haiku-4.5-api
+#       keys:
+#         - api-key: your-first-anthropic-key
+#           cloak:
+#             mode: never
+#     - name: claude-cloaked
+#       prefix: claude-cloaked
+#       request-retry: 0
+#       models:
+#         - name: claude-haiku-4-5-20251001
+#           alias: nolima-claude-haiku-4.5-api
+#       keys:
+#         - api-key: your-second-anthropic-key
+#           cloak:
+#             mode: always
