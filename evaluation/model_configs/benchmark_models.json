@@ -1,0 +1,277 @@
+{
+  "cliproxy_version_policy": {
+    "minimum": "7.2.84",
+    "last_tested": "8.0.48"
+  },
+  "transport_templates": {
+    "cliproxy_openai": {
+      "transport": "cliproxy",
+      "api_provider": "cliproxy-openai-responses",
+      "provider_channel": "codex",
+      "reasoning_class": "reasoning",
+      "token_limit_enforced": false,
+      "cliproxy_payload_override": true
+    },
+    "cliproxy_anthropic": {
+      "transport": "cliproxy",
+      "api_provider": "cliproxy-anthropic",
+      "provider_channel": "claude",
+      "reasoning_class": "reasoning"
+    },
+    "cliproxy_gemini": {
+      "transport": "cliproxy",
+      "api_provider": "cliproxy-gemini",
+      "provider_channel": "antigravity",
+      "reasoning_class": "reasoning",
+      "token_limit_enforced": false
+    }
+  },
+  "control_profiles": {
+    "openai_none_max": {
+      "regular": {
+        "reasoning_state": "disabled",
+        "reasoning_class": "standard",
+        "reasoning_control": "openai_effort",
+        "reasoning_disable_supported": true,
+        "effort": "none",
+        "effort_label": "none"
+      },
+      "cot": {
+        "reasoning_state": "maximum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "openai_effort",
+        "reasoning_disable_supported": false,
+        "effort": "max",
+        "effort_label": "max"
+      }
+    },
+    "openai_low_max": {
+      "regular": {
+        "reasoning_state": "minimum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "openai_effort",
+        "reasoning_disable_supported": false,
+        "effort": "low",
+        "effort_label": "low"
+      },
+      "cot": {
+        "reasoning_state": "maximum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "openai_effort",
+        "reasoning_disable_supported": false,
+        "effort": "max",
+        "effort_label": "max"
+      }
+    },
+    "anthropic_disabled_adaptive": {
+      "regular": {
+        "reasoning_state": "disabled",
+        "reasoning_class": "standard",
+        "reasoning_control": "anthropic_disabled",
+        "reasoning_disable_supported": true,
+        "thinking_mode": "disabled",
+        "effort": "low",
+        "effort_label": "disabled_low"
+      },
+      "cot": {
+        "reasoning_state": "maximum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "anthropic_adaptive",
+        "reasoning_disable_supported": true,
+        "thinking_mode": "adaptive",
+        "effort": "max",
+        "effort_label": "max"
+      }
+    },
+    "anthropic_fable_always": {
+      "regular": {
+        "reasoning_state": "minimum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "anthropic_always",
+        "reasoning_disable_supported": false,
+        "thinking_mode": "always",
+        "effort": "low",
+        "effort_label": "minimum_low"
+      },
+      "cot": {
+        "reasoning_state": "maximum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "anthropic_always",
+        "reasoning_disable_supported": false,
+        "thinking_mode": "always",
+        "effort": "max",
+        "effort_label": "max"
+      }
+    },
+    "anthropic_haiku_manual": {
+      "regular": {
+        "reasoning_state": "disabled",
+        "reasoning_class": "standard",
+        "reasoning_control": "anthropic_disabled",
+        "reasoning_disable_supported": true,
+        "thinking_mode": "disabled",
+        "effort_label": "disabled",
+        "sampling_controls": true
+      },
+      "cot": {
+        "reasoning_state": "maximum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "anthropic_manual",
+        "reasoning_disable_supported": true,
+        "thinking_mode": "manual",
+        "thinking_budget_reserve": 192,
+        "effort_label": "manual_maximum"
+      }
+    },
+    "gemini_low_high": {
+      "regular": {
+        "reasoning_state": "minimum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "gemini_thinking_level",
+        "reasoning_disable_supported": false,
+        "thinking_level": "low",
+        "effort_label": "minimum_low",
+        "sampling_controls": false
+      },
+      "cot": {
+        "reasoning_state": "maximum",
+        "reasoning_class": "reasoning",
+        "reasoning_control": "gemini_thinking_level",
+        "reasoning_disable_supported": false,
+        "thinking_level": "high",
+        "effort_label": "high",
+        "sampling_controls": false
+      }
+    }
+  },
+  "model_families": {
+    "gpt_5.6_sol": {
+      "display_name": "GPT-5.6 Sol",
+      "provider_family": "openai",
+      "context_window": 1050000,
+      "tokenizer_type": "tiktoken",
+      "tokenizer_model": "o200k_base",
+      "token_count_scale_factor": 1.0
+    },
+    "gpt_5.6_terra": {
+      "display_name": "GPT-5.6 Terra",
+      "provider_family": "openai",
+      "context_window": 1050000,
+      "tokenizer_type": "tiktoken",
+      "tokenizer_model": "o200k_base",
+      "token_count_scale_factor": 1.0
+    },
+    "gpt_5.6_luna": {
+      "display_name": "GPT-5.6 Luna",
+      "provider_family": "openai",
+      "context_window": 1050000,
+      "tokenizer_type": "tiktoken",
+      "tokenizer_model": "o200k_base",
+      "token_count_scale_factor": 1.0
+    },
+    "gpt_6_astra": {
+      "display_name": "GPT-6 Astra",
+      "provider_family": "openai",
+      "context_window": 1050000,
+      "tokenizer_type": "tiktoken",
+      "tokenizer_model": "o200k_base",
+      "token_count_scale_factor": 1.0
+    },
+    "claude_fable_5": {
+      "display_name": "Claude Fable 5",
+      "provider_family": "anthropic",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "tokenizer_type": "huggingface",
+      "tokenizer_model": "Xenova/claude-tokenizer",
+      "token_count_scale_factor": 1.3
+    },
+    "claude_opus_5": {
+      "display_name": "Claude Opus 5",
+      "provider_family": "anthropic",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "tokenizer_type": "huggingface",
+      "tokenizer_model": "Xenova/claude-tokenizer",
+      "token_count_scale_factor": 1.3
+    },
+    "claude_haiku_4.5": {
+      "display_name": "Claude Haiku 4.5",
+      "provider_family": "anthropic",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "tokenizer_type": "huggingface",
+      "tokenizer_model": "Xenova/claude-tokenizer",
+      "token_count_scale_factor": 1.0
+    },
+    "gemini_3.6_flash": {
+      "display_name": "Gemini 3.6 Flash",
+      "provider_family": "google",
+      "context_window": 1048576,
+      "tokenizer_type": "huggingface",
+      "tokenizer_model": "google/gemma-4-12B-it",
+      "token_count_scale_factor": 1.0
+    }
+  },
+  "transport_bindings": {
+    "cliproxy": {
+      "gpt_5.6_sol": {
+        "transport_template": "cliproxy_openai",
+        "binding_id": "cliproxy.gpt_5.6_sol.v1",
+        "client_alias": "nolima-codex-gpt-5.6-sol",
+        "provider_route": "gpt-5.6-sol",
+        "control_profile": "openai_none_max"
+      },
+      "gpt_5.6_terra": {
+        "transport_template": "cliproxy_openai",
+        "binding_id": "cliproxy.gpt_5.6_terra.v1",
+        "client_alias": "nolima-codex-gpt-5.6-terra",
+        "provider_route": "gpt-5.6-terra",
+        "control_profile": "openai_none_max"
+      },
+      "gpt_5.6_luna": {
+        "transport_template": "cliproxy_openai",
+        "binding_id": "cliproxy.gpt_5.6_luna.v1",
+        "client_alias": "nolima-codex-gpt-5.6-luna",
+        "provider_route": "gpt-5.6-luna",
+        "control_profile": "openai_none_max"
+      },
+      "gpt_6_astra": {
+        "transport_template": "cliproxy_openai",
+        "binding_id": "cliproxy.gpt_6_astra.v1",
+        "client_alias": "nolima-codex-gpt-6-astra",
+        "provider_route": "gpt-6-astra",
+        "control_profile": "openai_low_max"
+      },
+      "claude_fable_5": {
+        "transport_template": "cliproxy_anthropic",
+        "binding_id": "cliproxy.claude_fable_5.v1",
+        "client_alias": "nolima-claude-fable-5",
+        "provider_route": "claude-fable-5",
+        "control_profile": "anthropic_fable_always"
+      },
+      "claude_opus_5": {
+        "transport_template": "cliproxy_anthropic",
+        "binding_id": "cliproxy.claude_opus_5.v1",
+        "client_alias": "nolima-claude-opus-5",
+        "provider_route": "claude-opus-5",
+        "control_profile": "anthropic_disabled_adaptive"
+      },
+      "claude_haiku_4.5": {
+        "transport_template": "cliproxy_anthropic",
+        "binding_id": "cliproxy.claude_haiku_4.5.v1",
+        "client_alias": "nolima-claude-haiku-4.5",
+        "provider_route": "claude-haiku-4-5-20251001",
+        "control_profile": "anthropic_haiku_manual"
+      },
+      "gemini_3.6_flash": {
+        "transport_template": "cliproxy_gemini",
+        "binding_id": "cliproxy.gemini_3.6_flash.dynamic_v1",
+        "client_alias": "nolima-gemini-3.6-flash",
+        "provider_route": "gemini-3.6-flash-high",
+        "control_profile": "gemini_low_high",
+        "retired": true
+      }
+    }
+  }
+}
