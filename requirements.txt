@@ -2,7 +2,7 @@ openai>=2.38.0,<3
 anthropic>=0.77.0,<1
 tiktoken==0.7.0
 transformers==4.46.1
-sentencepiece>=0.2.0,<1
+sentencepiece>=0.2.0,<0.2.3
 PyYAML>=6.0,<7
 google-genai>=1.10.0,<2
 google-cloud-aiplatform==1.74.0
