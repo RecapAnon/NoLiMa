@@ -8,7 +8,6 @@ import io
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -17,17 +16,16 @@ from unittest import mock
 import httpx
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cliproxyapi import cliproxy_doctor as doctor_module
+from cliproxyapi import run_benchmark as runner
 
-import cliproxy_doctor as doctor_module
-import run_benchmark as runner
 
 class CLIProxyDoctorTests(unittest.TestCase):
     maxDiff = None
 
     def example_config(self):
         return yaml.safe_load(
-            (Path(__file__).parent / "cliproxy.example.yaml").read_text(encoding="utf-8")
+            (runner.PACKAGE_DIR / "cliproxy.example.yaml").read_text(encoding="utf-8")
         )
 
     def attest_config(self, config, models, **kwargs):
@@ -166,7 +164,7 @@ class CLIProxyDoctorTests(unittest.TestCase):
 
     def test_secret_free_proxy_config_disables_fallbacks_and_injection_modes(self):
         config = yaml.safe_load(
-            (Path(__file__).parent / "cliproxy.example.yaml").read_text(
+            (runner.PACKAGE_DIR / "cliproxy.example.yaml").read_text(
                 encoding="utf-8"
             )
         )
@@ -197,7 +195,7 @@ class CLIProxyDoctorTests(unittest.TestCase):
         self.assertEqual(doctor_module.proxy_config_warnings(config), [])
         self.assertIn(
             doctor_module.render_alias_block(),
-            (Path(__file__).parent / "cliproxy.example.yaml").read_text(encoding="utf-8"),
+            (runner.PACKAGE_DIR / "cliproxy.example.yaml").read_text(encoding="utf-8"),
         )
         override_rules = config["requests"]["payload"]["override"]
         self.assertEqual(len(override_rules), 4)
@@ -856,7 +854,7 @@ class CLIProxyDoctorTests(unittest.TestCase):
         with mock.patch.dict(os.environ, environment, clear=True):
             with self.assertRaisesRegex(RuntimeError, "placeholder"):
                 doctor_module.proxy_settings()
-        example = Path(__file__).parent / "cliproxy.example.yaml"
+        example = runner.PACKAGE_DIR / "cliproxy.example.yaml"
         with mock.patch.dict(os.environ, {}, clear=True):
             doctor_module.export_cliproxy_client_settings(example)
             with self.assertRaisesRegex(RuntimeError, "placeholder"):

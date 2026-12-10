@@ -131,7 +131,7 @@ The needle set and haystack data will be downloaded to the `data` directory from
 
 ### 3C. Models Behind CLIProxyAPI
 
-Models reached through a subscription login use the benchmark runner instead of a `run_config` file. See the [benchmark runner guide](evaluation/README.md) for setup, running, packaging and adding results to the tables.
+Models reached through a subscription login use the benchmark runner instead of a `run_config` file. See the [benchmark runner guide](evaluation/cliproxyapi/README.md) for setup, running, packaging and adding results to the tables.
 
 ### 4. Common Steps for Both Approaches
 

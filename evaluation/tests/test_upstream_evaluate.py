@@ -23,7 +23,7 @@ import async_evaluate
 from async_api_connector import APIConnector
 from async_evaluate import NoLiMa_Tester
 
-EVALUATION_DIR = Path(__file__).resolve().parent
+EVALUATION_DIR = Path(__file__).resolve().parents[1]
 # Git blob ids of upstream's files at RecapAnon/NoLiMa main. These files stay byte-identical.
 UPSTREAM_BLOBS = {
     "async_api_connector.py": "798bb05b3c28d36de7260a0aff5d6e0d39cd2752",
@@ -360,7 +360,7 @@ class UpstreamFilesTests(unittest.TestCase):
             "run_tests.py",
         ):
             with self.subTest(name):
-                text = (Path(__file__).parent / name).read_text(encoding="utf-8")
+                text = (EVALUATION_DIR / name).read_text(encoding="utf-8")
                 self.assertTrue(text.startswith(notice))
 
     def test_connector_and_notebook_are_byte_identical_to_upstream(self):

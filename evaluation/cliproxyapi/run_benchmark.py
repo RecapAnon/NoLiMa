@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Iterable
 from pathlib import Path
 
-from benchmark_common import (
+from .benchmark_common import (
     EFFECTIVE_LENGTH_RATIO,
     INVALID_KINDS,
     PROFILE,
@@ -46,9 +46,10 @@ from benchmark_common import (
     result_hash,
     resume_config_issue,
 )
-from run_telemetry import RunTelemetry, failure_fields
+from .run_telemetry import RunTelemetry, failure_fields
 
-EVALUATION_DIR = Path(__file__).resolve().parent
+PACKAGE_DIR = Path(__file__).resolve().parent
+EVALUATION_DIR = PACKAGE_DIR.parent
 REPO_DIR = EVALUATION_DIR.parent
 REGISTRY_PATH = EVALUATION_DIR / "model_configs" / "benchmark_models.json"
 DEFAULT_DATA_DIR = (REPO_DIR / "data").resolve()
@@ -1282,7 +1283,23 @@ def writer_is_active(results_root: Path, model: str) -> bool:
     return False
 
 
-WORKER_SCRIPT = EVALUATION_DIR / "cliproxy_evaluate.py"
+# The worker's arguments after the interpreter's, run from EVALUATION_DIR.
+WORKER_ARGS = ["-m", f"{__package__}.cliproxy_evaluate"]
+
+
+def worker_environment(environ) -> dict:
+    """Return environ for a worker, with EVALUATION_DIR and REPO_DIR first on PYTHONPATH.
+
+    The worker imports this package and upstream's modules from EVALUATION_DIR, and upstream's
+    data package from REPO_DIR, even where PYTHONSAFEPATH keeps its cwd off sys.path.
+    """
+    env = dict(environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(EVALUATION_DIR), str(REPO_DIR), *filter(None, [env.get("PYTHONPATH")])]
+    )
+    return env
+
+
 # How long a stopped run waits for its worker to save the replies it has already received.
 WORKER_SHUTDOWN_SECONDS = 30
 # How often run_worker acts on a Ctrl-C while its worker runs.
@@ -1414,11 +1431,7 @@ def run_jobs(
 
     with tempfile.TemporaryDirectory(prefix="nolima-benchmark-") as name:
         temporary = Path(name)
-        env = os.environ.copy()
-        existing_pythonpath = env.get("PYTHONPATH")
-        env["PYTHONPATH"] = (
-            f"{REPO_DIR}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(REPO_DIR)
-        )
+        env = worker_environment(os.environ)
         env["NOLIMA_PROVIDER_CONCURRENCY"] = str(concurrency)
         current_job: dict | None = None
         try:
@@ -1449,7 +1462,7 @@ def run_jobs(
                     route_attestation,
                     retry_refusals,
                 )
-                command = [sys.executable, "-u", str(WORKER_SCRIPT), "--config", str(config)]
+                command = [sys.executable, "-u", *WORKER_ARGS, "--config", str(config)]
                 print(
                     f">>> START {job['model']} {job['suite']} "
                     f"{context_token(job['length'])}"
@@ -2028,8 +2041,8 @@ def print_catalog() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     # cliproxy_doctor imports run_benchmark; register __main__ first to avoid loading twice.
-    sys.modules.setdefault("run_benchmark", sys.modules[__name__])
-    import cliproxy_doctor
+    sys.modules.setdefault(f"{__package__}.run_benchmark", sys.modules[__name__])
+    from . import cliproxy_doctor
 
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)

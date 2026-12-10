@@ -18,9 +18,10 @@ from collections.abc import Iterable
 from pathlib import Path
 
 import httpx
-import run_benchmark as rb
 import yaml
-from benchmark_common import (
+
+from . import run_benchmark as rb
+from .benchmark_common import (
     file_sha256,
     reasoning_marker_headers,
     sha256_json,

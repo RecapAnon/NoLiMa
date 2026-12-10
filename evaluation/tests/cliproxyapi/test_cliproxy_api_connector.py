@@ -12,7 +12,6 @@ import inspect
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 import threading
 import time
@@ -26,13 +25,12 @@ import httpx
 import openai
 from openai import APIStatusError, APITimeoutError
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import async_api_connector
 from async_api_connector import APIConnector
-import cliproxy_api_connector as connector_module
-import cliproxy_doctor as doctor_module
-from cliproxy_api_connector import (
+from cliproxyapi import cliproxy_api_connector as connector_module
+from cliproxyapi import cliproxy_doctor as doctor_module
+from cliproxyapi import run_benchmark as runner
+from cliproxyapi.cliproxy_api_connector import (
     CLIProxyConnector,
     EmptyResponseError,
     ProviderRefusalError,
@@ -41,9 +39,9 @@ from cliproxy_api_connector import (
     require_nonempty_response,
     validate_proxy_url,
 )
-from cliproxy_evaluate import ResumableTester
-import run_benchmark as runner
-from run_telemetry import RunTelemetry
+from cliproxyapi.cliproxy_evaluate import ResumableTester
+from cliproxyapi.run_telemetry import RunTelemetry
+
 
 class FakeHTTPResponse:
     def __init__(self, payload, status_code=200, headers=None):

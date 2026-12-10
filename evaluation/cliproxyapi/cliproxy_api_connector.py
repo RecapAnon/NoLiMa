@@ -26,14 +26,15 @@ from urllib.parse import quote
 import anthropic
 import httpx
 from async_api_connector import APIConnector
-from benchmark_common import (
+from openai import APIConnectionError, AsyncOpenAI, DefaultAsyncHttpxClient
+
+from .benchmark_common import (
     reasoning_marker_headers,
     refusal_category,
     validate_proxy_key,
     validate_proxy_url,
 )
-from openai import APIConnectionError, AsyncOpenAI, DefaultAsyncHttpxClient
-from run_telemetry import RunTelemetry, failure_fields
+from .run_telemetry import RunTelemetry, failure_fields
 
 CLIPROXY_TOKENIZER_MAPPING = {
     "cliproxy-openai-responses": "tiktoken",

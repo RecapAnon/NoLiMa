@@ -15,8 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import package_results as pr
-import run_benchmark as rb
+from cliproxyapi import package_results as pr
+from cliproxyapi import run_benchmark as rb
 
 BOOKS = [Path("rand_book_1.txt"), Path("rand_book_2.txt")]
 MODEL = "claude_haiku_4.5"

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from benchmark_common import atomic_write_json, is_secret_key
+from .benchmark_common import atomic_write_json, is_secret_key
 
 ABSOLUTE_PATH_RE = re.compile(
     r"(?<![\w:])/(?:[^/\s\"']+/)*[^/\s\"']+"

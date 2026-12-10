@@ -23,8 +23,8 @@ import tempfile
 import time
 from pathlib import Path
 
-import run_benchmark as rb
-from benchmark_common import (
+from . import run_benchmark as rb
+from .benchmark_common import (
     INVALID_KINDS,
     PROFILE,
     TRANSPORT,
@@ -221,7 +221,7 @@ def harness_revision() -> dict:
     commit = git("rev-parse", "HEAD")
     status = git("status", "--porcelain", "--untracked-files=all", "--", "evaluation")
     return {
-        "tool": "evaluation/package_results.py",
+        "tool": "evaluation/cliproxyapi/package_results.py",
         "harness_commit": commit,
         "harness_dirty": None
         if status is None

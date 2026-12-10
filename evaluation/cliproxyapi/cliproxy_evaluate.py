@@ -24,7 +24,9 @@ from pathlib import Path
 
 import yaml
 from async_evaluate import NoLiMa_Tester
-from benchmark_common import (
+from run_tests import build_tests
+
+from .benchmark_common import (
     TRANSPORT,
     atomic_write_json,
     checkpoint_route_issue,
@@ -40,9 +42,8 @@ from benchmark_common import (
     result_hash,
     resume_config_issue,
 )
-from cliproxy_api_connector import CLIProxyConnector, ProviderRefusalError
-from run_telemetry import failure_fields
-from run_tests import build_tests
+from .cliproxy_api_connector import CLIProxyConnector, ProviderRefusalError
+from .run_telemetry import failure_fields
 
 
 def relative_haystack_id(path: str) -> str:

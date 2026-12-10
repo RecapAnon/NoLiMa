@@ -19,9 +19,9 @@ import os
 import sys
 from pathlib import Path, PurePosixPath
 
-import package_results as pr
-import run_benchmark as rb
-from benchmark_common import (
+from . import package_results as pr
+from . import run_benchmark as rb
+from .benchmark_common import (
     EFFECTIVE_LENGTH_RATIO,
     INVALID_KINDS,
     PROFILE,

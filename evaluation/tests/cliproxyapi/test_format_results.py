@@ -12,10 +12,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import format_results as fr
-import package_results as pr
-import run_benchmark as rb
-from test_package_results import MODEL, PROFILE, FixtureCase, build_root, write_cell
+from cliproxyapi import format_results as fr
+from cliproxyapi import package_results as pr
+from cliproxyapi import run_benchmark as rb
+
+from .test_package_results import MODEL, PROFILE, FixtureCase, build_root, write_cell
 
 
 def rewrite_manifest(package_dir: Path, mutate, *, resign: bool = True) -> None:
@@ -372,7 +373,7 @@ class FormatResultsTests(FixtureCase):
             start = lines.index(title) + 1
             return lines[start:lines.index("", start)]
 
-        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        readme = (rb.REPO_DIR / "README.md").read_text(encoding="utf-8")
         headers = {
             "Main table": ("| Models               | Claimed Length", 1),
             "NoLiMa-Hard table": ("| Models                | Base Score", 3),

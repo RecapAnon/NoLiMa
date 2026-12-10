@@ -1,34 +1,34 @@
 # Benchmark Runner and CLIProxyAPI
 
-`evaluation/run_benchmark.py` runs NoLiMa on models reached through a subscription login or, for
-Claude, an API key. It sends provider-native requests through a local [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
+`evaluation/cliproxyapi/run_benchmark.py` runs NoLiMa on models reached through a subscription
+login or, for Claude, an API key. It sends provider-native requests through a local [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
 service, keeping the system and user prompts separate.
 
-Run the commands below from the repository root. The [main README](../README.md) holds the result
-tables and their caveats.
+Run the commands below from the `evaluation/` folder, where `run_tests.sh` also runs. The
+[main README](../../README.md) holds the result tables and their caveats.
 
 ## Running the Benchmark
 
 ### Quick Start
 
 Install the requirements and data from the
-[main README](../README.md#model-evaluation-instructions), and set up CLIProxyAPI as described in
+[main README](../../README.md#model-evaluation-instructions), and set up CLIProxyAPI as described in
 [the next section](#set-up-cliproxyapi). The runner and packaging tools require Python 3.11+ on
 Linux or macOS (POSIX `fcntl` locking and process groups); the first `doctor` or `run` on Claude
 or Gemini models also downloads their Hugging Face tokenizers to your local cache. Then check the
 setup, review the workload, and run it:
 
 ```bash
-python evaluation/run_benchmark.py list
+python -m cliproxyapi.run_benchmark list
 
-python evaluation/run_benchmark.py doctor \
+python -m cliproxyapi.run_benchmark doctor \
   --cliproxy-config ~/.config/cliproxyapi/config.yaml \
   --models gpt_5.6_terra --suites all --lengths base
 
-python evaluation/run_benchmark.py plan \
+python -m cliproxyapi.run_benchmark plan \
   --models gpt_5.6_terra --suites all --lengths chart --concurrency 12
 
-python evaluation/run_benchmark.py run \
+python -m cliproxyapi.run_benchmark run \
   --cliproxy-config ~/.config/cliproxyapi/config.yaml \
   --models gpt_5.6_terra --suites all --lengths chart --concurrency 12 --yes
 ```
@@ -55,8 +55,8 @@ binary, because the proxy runs
 elsewhere, it skips these checks and records the release as `externally_managed_unattested`.
 
 Keep the binary, login state, service unit and real configuration outside this repository. Copy
-`evaluation/cliproxy.example.yaml` elsewhere and authenticate one login per provider. The example
-uses the v8 layout, and the runner also reads v7 files. It binds to `127.0.0.1`, turns off proxy
+`evaluation/cliproxyapi/cliproxy.example.yaml` elsewhere and authenticate one login per provider.
+The example uses the v8 layout, and the runner also reads v7 files. It binds to `127.0.0.1`, turns off proxy
 retries and fallbacks, and sets the Claude cloak default to off.
 
 `doctor` and `run` read the proxy address and local key from the file given to `--cliproxy-config`,
@@ -94,7 +94,7 @@ or a wildcard, which makes the proxy listen beyond loopback.
 cloak it attests, and `plan`, `status` and `validate` take `--cloak` to count the same way:
 
 ```bash
-python evaluation/run_benchmark.py run \
+python -m cliproxyapi.run_benchmark run \
   --cliproxy-config ~/.config/cliproxyapi/config.yaml \
   --models claude_haiku_4.5 --suites all --lengths standard_chart \
   --route api --cloak off --yes
@@ -192,9 +192,9 @@ Description=NoLiMa benchmark %i
 
 [Service]
 Type=exec
-WorkingDirectory=%h/NoLiMa
+WorkingDirectory=%h/NoLiMa/evaluation
 EnvironmentFile=%h/.config/nolima/%i.env
-ExecStart=%h/NoLiMa/.venv/bin/python evaluation/run_benchmark.py run $NOLIMA_RUN_ARGS --cliproxy-config %h/.config/cliproxyapi/config.yaml --yes
+ExecStart=%h/NoLiMa/.venv/bin/python -m cliproxyapi.run_benchmark run $NOLIMA_RUN_ARGS --cliproxy-config %h/.config/cliproxyapi/config.yaml --yes
 KillSignal=SIGINT
 KillMode=mixed
 TimeoutStopSec=15min
@@ -213,15 +213,13 @@ systemd's default also signals the worker, and that second SIGINT can cut its sa
 ### Run the Offline Tests
 
 The tests make no provider requests. They need the needle sets and haystacks from
-[step 2 of the main README](../README.md#2-downloading-data):
+[step 2 of the main README](../../README.md#2-downloading-data):
 
 ```bash
-PYTHONPATH=.:evaluation python -m unittest \
-  test_benchmark_runner test_cliproxy_api_connector test_cliproxy_evaluate test_cliproxy_doctor \
-  test_cliproxy_api_key test_package_results test_format_results test_upstream_evaluate
+PYTHONPATH=.. python -m unittest discover -s tests -t .
 ```
 
-Set `NOLIMA_DATA_DIR` when the data lives outside `data/`.
+Set `NOLIMA_DATA_DIR` when the data lives outside the repository's `data/` folder.
 
 ## Publishing Results
 
@@ -248,7 +246,7 @@ lengths are added cell by cell. Payloads are copied byte for byte, and partial o
 never included.
 
 ```bash
-python evaluation/package_results.py \
+python -m cliproxyapi.package_results \
   --results-root ~/evaluation_results/nolima \
   --models claude_haiku_4.5 \
   --condition cloak_off \
@@ -266,7 +264,7 @@ repeatable `--note` text to record evidence and its limits.
 in-progress section:
 
 ```bash
-python evaluation/format_results.py \
+python -m cliproxyapi.format_results \
   --packages ~/evaluation_results/nolima_packages \
   --live-root ~/evaluation_results/nolima
 ```
@@ -279,7 +277,7 @@ Models marked † go on the chart with that mark.
 2. Print the Markdown for that package:
 
    ```bash
-   python evaluation/format_results.py \
+   python -m cliproxyapi.format_results \
      --packages ~/evaluation_results/nolima_packages/results_<model>_nolima_unbounded_cliproxy \
      --chart
    ```

@@ -24,15 +24,12 @@ from unittest import mock
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from benchmark_common import atomic_write_json, public_model_config, refusal_category, refusal_record_issue
-import cliproxy_doctor as doctor_module
-import cliproxy_evaluate
-from cliproxy_evaluate import ResumableTester
-import run_benchmark as runner
-from run_telemetry import RunTelemetry, failure_fields, sanitize_string, sanitize_value
-
+from cliproxyapi import cliproxy_doctor as doctor_module
+from cliproxyapi import cliproxy_evaluate
+from cliproxyapi import run_benchmark as runner
+from cliproxyapi.benchmark_common import atomic_write_json, public_model_config, refusal_category, refusal_record_issue
+from cliproxyapi.cliproxy_evaluate import ResumableTester
+from cliproxyapi.run_telemetry import RunTelemetry, failure_fields, sanitize_string, sanitize_value
 
 REGULAR_PROMPT = (
     "You will answer a question based on the following book snippet:\n\n"
@@ -61,14 +58,14 @@ COT_PROMPT = (
 STUB_RUNNER = """
 import collections, os, subprocess, sys, time
 from pathlib import Path
-import cliproxy_doctor
-import run_benchmark as rb
+from cliproxyapi import cliproxy_doctor
+from cliproxyapi import run_benchmark as rb
 
 cliproxy_doctor.export_cliproxy_client_settings = lambda path: None
 cliproxy_doctor.doctor = lambda *args: {"proxy_install": None, "route_attestation": None}
 rb.print_workload = lambda *args: {"counts": collections.Counter(), "remaining_calls": 1, "pending_calls": 1, "refused_calls": 0}
 rb.materialize_job = lambda *args, **kwargs: Path("job.json")
-rb.WORKER_SCRIPT = Path(sys.argv[2])
+rb.WORKER_ARGS = [sys.argv[2]]
 if "SHUTDOWN_SECONDS" in os.environ:
     rb.WORKER_SHUTDOWN_SECONDS = float(os.environ["SHUTDOWN_SECONDS"])
 if "RELEASE_LAUNCH" in os.environ:
@@ -678,6 +675,22 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 runner.main(arguments)
             run_jobs.assert_called_once()
 
+    def test_the_worker_starts_from_its_package(self):
+        # run starts the worker as a module of this package from evaluation/, and the worker
+        # imports upstream's evaluator and connector; PYTHONSAFEPATH keeps that cwd off sys.path.
+        environ = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+        completed = subprocess.run(
+            [sys.executable, "-u", *runner.WORKER_ARGS, "--help"],
+            cwd=runner.EVALUATION_DIR,
+            env=runner.worker_environment({**environ, "PYTHONSAFEPATH": "1"}),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+        self.assertIn("--config", completed.stdout)
+
     def test_worker_keeps_the_writer_lock_when_the_runner_dies(self):
         model = "gpt_5.6_sol"
         with tempfile.TemporaryDirectory() as directory:
@@ -829,7 +842,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         # systemd.kill(5): the default KillMode=control-group sends KillSignal to every process
         # in the unit, so the worker would also get the runner's SIGINT while it saves; mixed
         # and process send it to the main process alone.
-        guide = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")
+        guide = (runner.PACKAGE_DIR / "README.md").read_text(encoding="utf-8")
         unit = re.search(r"```ini\n(.*?)```", guide, re.DOTALL).group(1)
         settings = dict(re.findall(r"^(\w+)=(.*)$", unit, re.MULTILINE))
         kill_signal = signal.Signals[settings.get("KillSignal", "SIGTERM")]
@@ -873,7 +886,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("unrecognized arguments: --concurrency 2", error.getvalue())
 
     def test_guide_marks_every_model_that_requires_reasoning(self):
-        guide = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")
+        guide = (runner.PACKAGE_DIR / "README.md").read_text(encoding="utf-8")
         required = {
             model_id for model_id in runner.MODEL_VARIANTS if runner.requires_reasoning(model_id)
         }
@@ -2230,7 +2243,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 )
 
     def test_run_telemetry_survives_missing_user_and_preserves_structured_fields(self):
-        import run_telemetry
+        from cliproxyapi import run_telemetry
 
         with (
             mock.patch.object(run_telemetry.getpass, "getuser", side_effect=OSError("no passwd")),

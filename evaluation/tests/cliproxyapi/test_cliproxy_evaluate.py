@@ -6,7 +6,6 @@ import asyncio
 from copy import deepcopy
 import json
 from pathlib import Path
-import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -16,15 +15,13 @@ import warnings
 import anthropic
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import async_evaluate
-from benchmark_common import PUBLIC_CONFIG_KEYS, gemini_usage_issue, public_model_config
-from cliproxy_api_connector import ProviderRefusalError
-import cliproxy_evaluate
-from cliproxy_evaluate import ResumableTester
-import run_benchmark as runner
-from run_telemetry import RunTelemetry
+from cliproxyapi import cliproxy_evaluate
+from cliproxyapi import run_benchmark as runner
+from cliproxyapi.benchmark_common import PUBLIC_CONFIG_KEYS, gemini_usage_issue, public_model_config
+from cliproxyapi.cliproxy_api_connector import ProviderRefusalError
+from cliproxyapi.cliproxy_evaluate import ResumableTester
+from cliproxyapi.run_telemetry import RunTelemetry
 
 
 class RecordingConnector:
@@ -1526,7 +1523,7 @@ class NoticeTests(unittest.TestCase):
         )
         for name in ("cliproxy_api_connector.py", "cliproxy_evaluate.py"):
             with self.subTest(name):
-                text = (Path(__file__).parent / name).read_text(encoding="utf-8")
+                text = (runner.PACKAGE_DIR / name).read_text(encoding="utf-8")
                 self.assertTrue(text.startswith(notice))
 
 

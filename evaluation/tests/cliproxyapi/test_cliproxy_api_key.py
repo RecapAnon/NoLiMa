@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -15,14 +14,13 @@ from unittest import mock
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import async_evaluate
-from benchmark_common import public_model_config
-import cliproxy_doctor as doctor_module
-import cliproxy_evaluate
-import run_benchmark as runner
-from test_cliproxy_api_connector import bare_connector
+from cliproxyapi import cliproxy_doctor as doctor_module
+from cliproxyapi import cliproxy_evaluate
+from cliproxyapi import run_benchmark as runner
+from cliproxyapi.benchmark_common import public_model_config
+
+from .test_cliproxy_api_connector import bare_connector
 
 
 class APIKeyContinuationTests(unittest.TestCase):
