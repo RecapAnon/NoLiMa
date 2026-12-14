@@ -1,0 +1,2 @@
+# Optional local model server (install in a separate environment; evaluation talks to vLLM over HTTP).
+vllm
