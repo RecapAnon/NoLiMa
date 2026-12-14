@@ -67,7 +67,7 @@ def bare_connector(provider: str, model_config: dict, api) -> CLIProxyConnector:
     connector.model_config = model_config
     connector.SYSTEM_PROMPT = "You are a helpful assistant"
     connector.api = api
-    connector._semaphore = asyncio.Semaphore(connector_module.PROVIDER_CONCURRENCY)
+    connector._semaphore = asyncio.Semaphore(connector_module._provider_concurrency())
     connector._completion_times = deque(maxlen=100)
     connector._wait_episodes = {}
     connector._closed = False
@@ -214,6 +214,7 @@ class CLIProxyConnectorTests(unittest.TestCase):
                 },
                 clear=False,
             ),
+            mock.patch.object(async_api_connector.tiktoken, "get_encoding"),
             mock.patch.object(connector_module, "AsyncOpenAI") as client,
         ):
             CLIProxyConnector(
@@ -421,6 +422,54 @@ class CLIProxyConnectorTests(unittest.TestCase):
         )
         self.assertNotIn("temperature", generation)
         self.assertNotIn("topP", generation)
+
+    def test_terminal_failure_stops_queued_calls(self):
+        connector = bare_connector("cliproxy-gemini", {"max_retries": 0}, None)
+        connector._semaphore = asyncio.Semaphore(1)
+        calls = []
+
+        async def send():
+            calls.append(1)
+            await asyncio.sleep(0)
+            raise RuntimeError("terminal")
+
+        async def run():
+            return await asyncio.gather(
+                *(connector._request_with_retry(send) for _ in range(3)), return_exceptions=True
+            )
+
+        with mock.patch.object(connector, "_event") as events:
+            errors = asyncio.run(run())
+        self.assertEqual([call.args[0] for call in events.call_args_list].count("provider_failed"), 1)
+        self.assertEqual(calls, [1])
+        self.assertTrue(all(isinstance(error, RuntimeError) for error in errors))
+
+    def test_later_reply_wakes_waiters(self):
+        connector = bare_connector("cliproxy-gemini", {}, None)
+
+        async def run():
+            connector._wait_episodes["quota"] = (connector._monotonic(), time.time())
+            connector._resume_at = connector._monotonic() + 3600
+            sleeper = asyncio.create_task(connector._hold_for_waits(0))
+            await asyncio.sleep(0)
+            connector._end_wait_episodes()
+            await asyncio.wait_for(sleeper, timeout=2)
+
+        asyncio.run(run())
+
+    def test_shorter_retry_keeps_the_shared_deadline_in_status(self):
+        connector = bare_connector("cliproxy-gemini", {}, None)
+        connector._resume_at = 14400
+        with (
+            mock.patch.object(connector, "_monotonic", return_value=0),
+            mock.patch.object(connector_module.time, "time", return_value=100),
+            mock.patch.object(connector, "_sleep_until_resumed", return_value=True),
+            mock.patch.object(connector, "_write_status") as status,
+        ):
+            asyncio.run(connector._wait(
+                connector_module.WAIT_POLICIES[429], RuntimeError(), 429, {"retry-after": "60"}, 0
+            ))
+        self.assertEqual(status.call_args.kwargs["quota_cooldown_until"], 14500)
 
     def test_429_waits_for_reset_then_resumes(self):
         class QuotaError(Exception):
@@ -1196,6 +1245,7 @@ class CLIProxyConnectorTests(unittest.TestCase):
         async def exercise():
             client = httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{server.server_port}",
+                trust_env=False,
                 limits=httpx.Limits(max_connections=12, max_keepalive_connections=12),
             )
             connector = bare_connector(
@@ -1219,7 +1269,7 @@ class CLIProxyConnectorTests(unittest.TestCase):
 
         try:
             with (
-                mock.patch.object(connector_module, "PROVIDER_CONCURRENCY", 12),
+                mock.patch.dict(os.environ, {"NOLIMA_PROVIDER_CONCURRENCY": "12"}),
                 warnings.catch_warnings(record=True) as caught,
             ):
                 warnings.simplefilter("always")
@@ -1389,15 +1439,17 @@ class CLIProxyAdapterTests(unittest.TestCase):
 
     def generate(self, provider, *replies, max_tokens=192, **config):
         self.proxy.replies = list(replies)
-        return asyncio.run(
-            self.connector(provider, **config).generate_response(
-                system_prompt="",
-                user_prompt="Who?",
-                max_tokens=max_tokens,
-                temperature=0.0,
-                top_p=1.0,
-            )
-        )
+        async def send():
+            connector = self.connector(provider, **config)
+            try:
+                return await connector.generate_response(
+                    system_prompt="", user_prompt="Who?", max_tokens=max_tokens,
+                    temperature=0.0, top_p=1.0,
+                )
+            finally:
+                await connector.aclose()
+
+        return asyncio.run(send())
 
     def test_responses_adapter_sends_a_native_request(self):
         result = self.generate(
@@ -1835,6 +1887,12 @@ class CLIProxyAdapterTests(unittest.TestCase):
                     self.generate("cliproxy-gemini", (200, empty))
                 self.assertEqual(len(self.proxy.requests), 3)
 
+    def test_gemini_rejects_malformed_token_counts_before_checkpointing(self):
+        for count in (-1, True, 1.9):
+            reply = {**GENERATE_REPLY, "usageMetadata": {"candidatesTokenCount": count}}
+            with self.subTest(count=count), self.assertRaises(connector_module.UnreadableResponseError):
+                self.generate("cliproxy-gemini", (200, reply), empty_response_retries=0)
+
     def test_gemini_adapter_sends_a_native_request(self):
         result = self.generate(
             "cliproxy-gemini", (200, GENERATE_REPLY), thinking_level="low", sampling_controls=False
@@ -1924,6 +1982,12 @@ class CLIProxyAdapterTests(unittest.TestCase):
                 self.assertEqual(len(self.proxy.requests), 2)
                 with self.assertRaises(EmptyResponseError):
                     self.generate(provider, (200, reply), empty_response_retries=0)
+
+    def test_gemini_rejects_missing_usage(self):
+        for usage in (None, {}, {"promptTokenCount": 4}):
+            with self.subTest(usage=usage), self.assertRaises(connector_module.UnreadableResponseError):
+                self.generate("cliproxy-gemini", (200, {**GENERATE_REPLY, "usageMetadata": usage}),
+                              empty_response_retries=0)
 
     def test_an_unreadable_reply_is_retried_like_an_empty_one(self):
         # An HTTP 200 body that is not the reply it should be: a page, another JSON value, an
@@ -2029,7 +2093,9 @@ class CLIProxyAdapterTests(unittest.TestCase):
     def test_sdk_clients_leave_retries_to_generate_response(self):
         for provider in ("cliproxy-openai-responses", "cliproxy-anthropic"):
             with self.subTest(provider):
-                self.assertEqual(self.connector(provider).api.max_retries, 0)
+                connector = self.connector(provider)
+                self.addCleanup(asyncio.run, connector.aclose())
+                self.assertEqual(connector.api.max_retries, 0)
 
     def test_proxy_url_must_be_a_bare_loopback_origin(self):
         for url in ("http://127.0.0.1:8317", "http://localhost:8317/", "https://[::1]:8317"):
@@ -2157,7 +2223,7 @@ class CLIProxyAdapterTests(unittest.TestCase):
                     metric="contains",
                     test_name="case",
                 )
-                asyncio.run(tester.evaluate_async())
+                tester.evaluate()
 
                 self.assertEqual(len(self.proxy.requests), 2)
                 self.assertIn("Yuki lives near Kyoto.", json.dumps(self.proxy.requests[0].body))
@@ -2211,7 +2277,7 @@ class CLIProxyAdapterTests(unittest.TestCase):
                 metric="contains",
                 test_name="case",
             )
-            asyncio.run(tester.evaluate_async())
+            tester.evaluate()
 
             saved = json.loads(next((root / "results").glob("*.json")).read_text())
             self.assertEqual(saved["resolved_model"], "provider-model")

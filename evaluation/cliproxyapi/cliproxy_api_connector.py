@@ -66,7 +66,6 @@ def _provider_concurrency() -> int:
     return value
 
 
-PROVIDER_CONCURRENCY = _provider_concurrency()
 # Quota (429) and proxy outage (503) waits share these limits.
 MAX_WAIT_SECONDS = 5 * 60 * 60
 FAST_RETRY_WINDOW_SECONDS = 5 * 60
@@ -228,6 +227,8 @@ class CLIProxyConnector(APIConnector):
     # Monotonic time before which no request is sent: a quota or outage reply's wait holds
     # every request on this connector, not only the one it answered.
     _resume_at = 0.0
+    _resumed = None
+    _stopped = False
 
     def __init__(
         self,
@@ -261,6 +262,7 @@ class CLIProxyConnector(APIConnector):
         validate_proxy_url(api_url)
         validate_proxy_key(api_key)
 
+        self.concurrency = _provider_concurrency()
         # Upstream builds the tokenizer, and no client for these providers.
         kwargs.setdefault("tokenizer_type", CLIPROXY_TOKENIZER_MAPPING[api_provider])
         super().__init__(api_key, api_url, api_provider, model, **kwargs)
@@ -299,7 +301,7 @@ class CLIProxyConnector(APIConnector):
 
         self.token_count_scale_factor = kwargs.get("token_count_scale_factor", 1.0)
         self.client_version = get_client_version(api_provider)
-        self._semaphore = asyncio.Semaphore(PROVIDER_CONCURRENCY)
+        self._semaphore = asyncio.Semaphore(self.concurrency)
         self._completion_times = deque(maxlen=100)
         # Wait name -> (monotonic start, Unix start) of the current wait episode.
         self._wait_episodes = {}
@@ -463,6 +465,26 @@ class CLIProxyConnector(APIConnector):
             self._event(f"{policy.name}_resumed", **{f"{policy.name}_wait_seconds": waited})
         if ended:
             self._resume_at = 0.0
+            if self._resumed is not None:
+                self._resumed.set()
+                self._resumed = None
+
+    async def _sleep_until_resumed(self, delay: float) -> bool:
+        """Return true if another reply ended the episode before the timer expired."""
+        if self._resumed is None:
+            self._resumed = asyncio.Event()
+        resumed = self._resumed
+        timer = asyncio.create_task(asyncio.sleep(delay))
+        wake = asyncio.create_task(resumed.wait())
+        try:
+            await asyncio.wait((timer, wake), return_when=asyncio.FIRST_COMPLETED)
+            if timer.done():
+                timer.result()
+            return resumed.is_set()
+        finally:
+            timer.cancel()
+            wake.cancel()
+            await asyncio.gather(timer, wake, return_exceptions=True)
 
     def _record_refusal(self, refusal: ProviderRefusalError) -> None:
         """Log a refusal. It is a reply, so it counts in the call rate and ends any quota or
@@ -520,6 +542,7 @@ class CLIProxyConnector(APIConnector):
             delay = max(delay, SLOW_RETRY_SECONDS)
         delay = min(_add_jitter(delay), remaining)
         self._resume_at = max(self._resume_at, now + delay)
+        shared_delay = self._resume_at - now
         wait_fields = {
             f"{name}_wait_seconds": waited,
             f"{name}_wait_limit_seconds": budget,
@@ -527,11 +550,11 @@ class CLIProxyConnector(APIConnector):
         self._write_status(
             f"{name}_cooldown",
             **{
-                f"{name}_cooldown_until": time.time() + delay,
+                f"{name}_cooldown_until": time.time() + shared_delay,
                 f"{name}_wait_started_unix": started_unix,
             },
             **wait_fields,
-            retry_after_seconds=delay,
+            retry_after_seconds=shared_delay,
             status_code=status,
             error_type=type(error).__name__,
             failure_stage=policy.cooldown_stage,
@@ -542,7 +565,8 @@ class CLIProxyConnector(APIConnector):
             retry_after_seconds=delay,
             status_code=status,
         )
-        await asyncio.sleep(delay)
+        if await self._sleep_until_resumed(delay):
+            return 0.0
         return now + delay
 
     async def _hold_for_waits(self, slept_until: float) -> None:
@@ -553,8 +577,8 @@ class CLIProxyConnector(APIConnector):
         """
         target = self._resume_at
         while target > slept_until and target > (now := self._monotonic()):
-            await asyncio.sleep(target - now)
-            if self._resume_at == target:
+            resumed = await self._sleep_until_resumed(target - now)
+            if not resumed and self._resume_at == target:
                 break
             target = self._resume_at
 
@@ -569,6 +593,8 @@ class CLIProxyConnector(APIConnector):
         try:
             async with self._semaphore:
                 await self._hold_for_waits(slept_until)
+                if self._stopped:
+                    raise RuntimeError("A previous request stopped this job")
                 result = await operation()
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise self._unreadable(error) from None
@@ -586,6 +612,17 @@ class CLIProxyConnector(APIConnector):
         )
 
     async def _request_with_retry(self, operation, *, parse=None):
+        # The worker owns one connector per job. Close admission synchronously before
+        # a queued operation can run, even while the evaluator is still saving replies.
+        try:
+            return await self._retry(operation, parse=parse)
+        except ProviderRefusalError:
+            raise
+        except Exception:
+            self._stopped = True
+            raise
+
+    async def _retry(self, operation, *, parse):
         """Await operation until it succeeds, and return parse(result) when parse is given.
 
         parse raises EmptyResponseError for a reply with no text, which is retried, as is a
@@ -650,6 +687,9 @@ class CLIProxyConnector(APIConnector):
                 self._record_refusal(refusal)
                 raise
             except Exception as error:
+                if self._stopped:
+                    # A queued operation was denied admission after the terminal failure.
+                    raise
                 status, headers = self._status_and_headers(error)
                 if status in WAIT_POLICIES:
                     # A wait another request set meanwhile still holds this one.
@@ -730,11 +770,6 @@ class CLIProxyConnector(APIConnector):
                 and getattr(completion, "model", None) != self.model_config.get("provider_route")
             ):
                 raise RuntimeError("API-key response model differs from the attested upstream model")
-            response_text = "".join(
-                block.text
-                for block in completion.content
-                if getattr(block, "type", None) == "text" and getattr(block, "text", None)
-            )
             if completion.stop_reason == "refusal":
                 # The safety layer stopped the reply, so any text it has is not an answer.
                 details = getattr(completion, "stop_details", None)
@@ -742,6 +777,11 @@ class CLIProxyConnector(APIConnector):
                     details.get("category") if isinstance(details, dict) else getattr(details, "category", None)
                 )
                 raise ProviderRefusalError(category)
+            response_text = "".join(
+                block.text
+                for block in completion.content
+                if getattr(block, "type", None) == "text" and getattr(block, "text", None)
+            )
             response_text = require_nonempty_response(response_text, self.api_provider)
             cache_creation_tokens = getattr(completion.usage, "cache_creation_input_tokens", 0) or 0
             cache_read_tokens = getattr(completion.usage, "cache_read_input_tokens", 0) or 0
@@ -766,29 +806,38 @@ class CLIProxyConnector(APIConnector):
                 f"{self.api_provider} returned no candidates; no result was saved"
             )
         candidate = candidates[0]
+        reason = str(candidate.get("finishReason", ""))
+        if reason in GEMINI_REFUSAL_REASONS:
+            # A blocked candidate's text is cut short, so it is not an answer.
+            raise ProviderRefusalError(reason.lower())
         parts = ((candidate.get("content") or {}).get("parts") or [])
         response_text = "".join(
             part["text"]
             for part in parts
             if isinstance(part, dict) and part.get("text") and not part.get("thought", False)
         )
-        reason = str(candidate.get("finishReason", ""))
-        if reason in GEMINI_REFUSAL_REASONS:
-            # A blocked candidate's text is cut short, so it is not an answer.
-            raise ProviderRefusalError(reason.lower())
-        usage = completion.get("usageMetadata") or {}
-        prompt_tokens = int(usage.get("promptTokenCount") or 0)
-        answer_tokens = int(usage.get("candidatesTokenCount") or 0)
-        reasoning_tokens = int(usage.get("thoughtsTokenCount") or 0)
+        usage = completion.get("usageMetadata")
+        if not isinstance(usage, dict) or not {"promptTokenCount", "candidatesTokenCount"} <= usage.keys():
+            raise ValueError("Missing Gemini prompt or candidate usage")
+
+        def count(field, default=0):
+            value = usage.get(field, default)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"Invalid Gemini counter {field}")
+            return value
+
+        prompt_tokens = count("promptTokenCount")
+        answer_tokens = count("candidatesTokenCount")
+        reasoning_tokens = count("thoughtsTokenCount")
         completion_tokens = answer_tokens + reasoning_tokens
         return {
             "response": require_nonempty_response(response_text, self.api_provider),
             "prompt_tokens": prompt_tokens,
             "answer_tokens": answer_tokens,
             "completion_tokens": completion_tokens,
-            "total_tokens": int(usage.get("totalTokenCount") or (prompt_tokens + completion_tokens)),
+            "total_tokens": count("totalTokenCount", prompt_tokens + completion_tokens),
             "finish_reason": reason.lower(),
-            "cached_tokens": usage.get("cachedContentTokenCount"),
+            "cached_tokens": count("cachedContentTokenCount") if usage.get("cachedContentTokenCount") is not None else None,
             "reasoning_tokens": reasoning_tokens,
             "resolved_model": completion.get("modelVersion", self.model),
         }
