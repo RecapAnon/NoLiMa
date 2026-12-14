@@ -9,7 +9,6 @@
       "api_provider": "cliproxy-openai-responses",
       "provider_channel": "codex",
       "reasoning_class": "reasoning",
-      "token_limit_enforced": false,
       "cliproxy_payload_override": true
     },
     "cliproxy_anthropic": {
@@ -22,8 +21,7 @@
       "transport": "cliproxy",
       "api_provider": "cliproxy-gemini",
       "provider_channel": "antigravity",
-      "reasoning_class": "reasoning",
-      "token_limit_enforced": false
+      "reasoning_class": "reasoning"
     }
   },
   "control_profiles": {

@@ -51,7 +51,7 @@ from .run_telemetry import RunTelemetry, failure_fields
 PACKAGE_DIR = Path(__file__).resolve().parent
 EVALUATION_DIR = PACKAGE_DIR.parent
 REPO_DIR = EVALUATION_DIR.parent
-REGISTRY_PATH = EVALUATION_DIR / "model_configs" / "benchmark_models.json"
+REGISTRY_PATH = PACKAGE_DIR / "benchmark_models.json"
 DEFAULT_DATA_DIR = (REPO_DIR / "data").resolve()
 
 
@@ -1115,7 +1115,6 @@ def build_model_config(
         ),
         "client_proxy_version_policy": proxy_version_policy_label(),
         "client_proxy_installation": "externally_managed",
-        "token_limit_enforced": spec.get("token_limit_enforced", True),
         "status_file": str(status_file),
     }
     if proxy_install is not None:

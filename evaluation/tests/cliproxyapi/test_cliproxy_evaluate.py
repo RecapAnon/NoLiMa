@@ -1370,7 +1370,6 @@ class ResumableTesterTests(unittest.TestCase):
             "status_file",
             "system_prompt",
             "timeout",
-            "token_limit_enforced",
             "transport",
             "transport_binding_id",
             "upstream_model",
