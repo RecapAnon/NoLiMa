@@ -19,12 +19,12 @@ import os
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 from . import run_benchmark as rb
 from .benchmark_common import (
+    read_regular,
     INVALID_KINDS,
     PROFILE,
     TRANSPORT,
@@ -108,6 +108,7 @@ def survey_cells(
                     invalid_files.append(f"{relative}: {kind}")
             cells[suite][length] = {
                 "paths": paths,
+                "job": job,
                 "counts": dict(sorted(counts.items())),
                 "partial_placements": partial_placements,
                 "issues": issues,
@@ -117,11 +118,14 @@ def survey_cells(
     return cells
 
 
+def required_lengths(suite: str) -> list[int]:
+    return [length for length in rb.suite_lengths(suite) if length <= REQUIRED_MAX_LENGTH]
+
+
 def check_completeness_bar(model: str, cells: dict) -> None:
     problems = []
     for suite in PACKAGE_SUITES:
-        required = [length for length in rb.suite_lengths(suite) if length <= REQUIRED_MAX_LENGTH]
-        for length in required:
+        for length in required_lengths(suite):
             cell = cells[suite].get(length)
             if cell is None:
                 problems.append(f"{suite} {rb.context_token(length)}: exceeds context window")
@@ -156,8 +160,13 @@ def plan_payloads(results_root: Path, cells: dict, condition: str) -> list[dict]
             if not cell["complete"]:
                 continue
             for source in cell["paths"]:
-                raw = source.read_bytes()
+                raw = read_regular(source)
                 data = json.loads(raw)
+                # The source can change after the completeness survey. Validate the
+                # exact bytes whose digest will guard publication.
+                kind, issues, *_ = rb.classify_data(source, cell["job"], data)
+                if kind != "canonical":
+                    raise PackageError(f"{source} changed after the survey: {kind}: {'; '.join(issues)}")
                 source_name = source.relative_to(results_root).as_posix()
                 eval_name = rb.safe_result_component(data.get("eval_name"), "eval name")
                 file_name = f"{eval_name}.json"
@@ -209,8 +218,9 @@ def harness_revision() -> dict:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=10,
             )
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return None
         return completed.stdout.strip() if completed.returncode == 0 else None
 
@@ -219,7 +229,10 @@ def harness_revision() -> dict:
         return line.startswith("?? ") and ("__pycache__/" in line or line.endswith(".pyc"))
 
     commit = git("rev-parse", "HEAD")
-    status = git("status", "--porcelain", "--untracked-files=all", "--", "evaluation")
+    status = git(
+        "status", "--porcelain", "--untracked-files=all", "--",
+        "evaluation", "requirements.txt", "requirements-vllm.txt",
+    )
     return {
         "tool": "evaluation/cliproxyapi/package_results.py",
         "harness_commit": commit,
@@ -315,7 +328,7 @@ def _inspect_generated(path: Path, raw: bytes) -> tuple[str, str | None]:
     state = _existing_file_state(path)
     if state != "file":
         return state, None
-    existing = path.read_bytes()
+    existing = read_regular(path)
     return ("unchanged" if existing == raw else "update"), hashlib.sha256(existing).hexdigest()
 
 
@@ -471,7 +484,7 @@ def _ensure_confined_dir(root_fd: int, relative: Path, display_root: Path):
 
 
 def _fd_sha256(dir_fd: int, name: str) -> str:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise PackageError(f"{name} is not a regular file")
@@ -523,7 +536,7 @@ def apply_package(plan: dict, *, check_writers=None) -> int:
     changed += [
         relative
         for relative, raw in plan["generated"].items()
-        if (package_dir / relative).is_symlink()
+        if _existing_file_state(package_dir / relative) == "conflict"
         or existing_sha256(package_dir / relative)
         not in (plan["generated_before"][relative], hashlib.sha256(raw).hexdigest())
     ]
@@ -548,7 +561,7 @@ def apply_package(plan: dict, *, check_writers=None) -> int:
                 continue
             if state == "conflict":
                 raise PackageError(f"{entry['path']} changed during export; it was not replaced")
-            raw = (plan["results_root"] / entry["source"]).read_bytes()
+            raw = read_regular(plan["results_root"] / entry["source"])
             if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
                 raise PackageError(f"{entry['source']} changed during export")
             rel_path = Path(entry["path"])
@@ -616,27 +629,14 @@ def _new_replaced_dir_in_fd(out_fd: int, package_dir: Path) -> tuple[Path, int]:
     raise PackageError(f"Could not create replaced metadata directory for {package_dir.name}")
 
 
-def new_replaced_dir(package_dir: Path) -> Path:
-    """Make a new directory, outside the package, for the files one export replaces."""
-    replaced_root = package_dir.parent / REPLACED_DIR_NAME
-    if replaced_root.is_symlink():
-        raise PackageError(f"{replaced_root} is reached through a link; nothing written")
-    parent = replaced_root / package_dir.name
-    if parent.is_symlink():
-        raise PackageError(f"{parent} is reached through a link; nothing written")
-    parent.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    return Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=parent))
-
-
 def replace_generated(
     destination: Path,
     raw: bytes,
     before: str | None,
     replaced_dir: Path | None,
     *,
-    pkg_fd: int | None = None,
-    kept_fd: int | None = None,
+    pkg_fd: int,
+    kept_fd: int | None,
 ) -> None:
     """Publish raw at destination only if it still holds the bytes planned over.
 
@@ -644,52 +644,57 @@ def replace_generated(
     even through a descriptor opened earlier, lands in the kept file or in a new one that
     stops the export.
     """
-    with contextlib.ExitStack() as stack:
-        if pkg_fd is None:
-            pkg_fd = _open_dir_nofollow(destination.parent)
-            stack.callback(os.close, pkg_fd)
-        name = destination.name
-        kept = None
-        if before is not None:
-            if kept_fd is None:
-                kept_fd = _open_dir_nofollow(replaced_dir)
-                stack.callback(os.close, kept_fd)
-            try:
-                st = os.stat(name, dir_fd=pkg_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                raise PackageError(f"{name} was removed during export") from None
-            if stat.S_ISLNK(st.st_mode):
-                raise PackageError(f"{name} is reached through a link; nothing written")
-            kept = replaced_dir / name
-            try:
-                os.rename(name, name, src_dir_fd=pkg_fd, dst_dir_fd=kept_fd)
-            except FileNotFoundError:
-                raise PackageError(f"{name} was removed during export") from None
-            if _fd_sha256(kept_fd, name) != before:
-                with contextlib.suppress(FileExistsError):
-                    os.link(name, name, src_dir_fd=kept_fd, dst_dir_fd=pkg_fd)
-                raise PackageError(
-                    f"{name} changed during export; it was not replaced, and it is kept as {kept}"
-                )
+    name = destination.name
+    kept = None
+    if before is not None:
         try:
-            _atomic_write_exclusive_in_dir(pkg_fd, name, raw, mode=0o644)
-        except FileExistsError:
-            note = f"; the earlier file is kept as {kept}" if kept else ""
-            raise PackageError(f"{name} appeared during export; it was not replaced{note}") from None
-        if kept is not None and _fd_sha256(kept_fd, name) != before:
-            raise PackageError(f"{name} changed during export; the changed file is kept as {kept}")
+            st = os.stat(name, dir_fd=pkg_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            raise PackageError(f"{name} was removed during export") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise PackageError(f"{name} is reached through a link; nothing written")
+        kept = replaced_dir / name
+        try:
+            os.rename(name, name, src_dir_fd=pkg_fd, dst_dir_fd=kept_fd)
+        except FileNotFoundError:
+            raise PackageError(f"{name} was removed during export") from None
+        if _fd_sha256(kept_fd, name) != before:
+            with contextlib.suppress(FileExistsError):
+                os.link(name, name, src_dir_fd=kept_fd, dst_dir_fd=pkg_fd)
+            raise PackageError(
+                f"{name} changed during export; it was not replaced, and it is kept as {kept}"
+            )
+    try:
+        _atomic_write_exclusive_in_dir(pkg_fd, name, raw, mode=0o644)
+    except FileExistsError:
+        note = f"; the earlier file is kept as {kept}" if kept else ""
+        raise PackageError(f"{name} appeared during export; it was not replaced{note}") from None
+    if kept is not None and _fd_sha256(kept_fd, name) != before:
+        raise PackageError(f"{name} changed during export; the changed file is kept as {kept}")
 
 
 def hold_export_lock(output_dir: Path):
     """Return the open, exclusively locked export lock of output_dir; closing it unlocks."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    lock = (output_dir / EXPORT_LOCK_NAME).open("ab")
+    directory = _open_dir_nofollow(output_dir)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        raise PackageError(f"Another export is writing to {output_dir}") from None
-    return lock
+        fd = os.open(EXPORT_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=directory)
+    except OSError as error:
+        raise PackageError(f"Cannot open export lock in {output_dir}: {error}") from error
+    finally:
+        os.close(directory)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PackageError(f"Export lock in {output_dir} is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PackageError(f"Another export is writing to {output_dir}") from None
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def describe(plan: dict) -> None:
@@ -758,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
             raise PackageError(f"Benchmark writers started during the export: {started}; nothing written")
     except (PackageError, ValueError, RuntimeError, OSError, json.JSONDecodeError) as error:
         locks.close()
-        parser.error(str(error))
+        parser.exit(1, f"error: {error}\n")
     with locks:
         for plan in plans:
             describe(plan)
@@ -775,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
                     if "replaced_dir" in plan:
                         print(f"  replaced metadata kept in {plan['replaced_dir']}")
             except (PackageError, OSError) as error:
-                parser.error(str(error))
+                parser.exit(1, f"error: {error}\n")
     return 0
 
 

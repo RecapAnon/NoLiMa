@@ -333,6 +333,14 @@ class PackageResultsTests(FixtureCase):
         with self.assertRaisesRegex(pr.PackageError, "nothing written"):
             pr.apply_package(plan)
 
+    def test_metadata_directory_appearing_after_planning_blocks_all_writes(self):
+        build_root(self.root)
+        plan = pr.prepare_package(self.root, MODEL, "cloak_off", [], self.out)
+        (self.package_dir / pr.MANIFEST_NAME).mkdir(parents=True)
+        with self.assertRaisesRegex(pr.PackageError, "changed after planning"):
+            pr.apply_package(plan)
+        self.assertFalse((self.package_dir / "regular").exists())
+
     def test_destination_changed_after_planning_is_refused(self):
         build_root(self.root)
         self.assertEqual(self.export(), 0)
@@ -542,7 +550,7 @@ class PackageResultsTests(FixtureCase):
                 self.assertRaises(SystemExit) as raised,
             ):
                 self.export()
-            self.assertEqual(raised.exception.code, 2)
+            self.assertEqual(raised.exception.code, 1)
 
     @unittest.skipUnless(shutil.which("git"), "needs git")
     def test_bytecode_caches_do_not_mark_the_harness_dirty(self):
@@ -552,7 +560,12 @@ class PackageResultsTests(FixtureCase):
         module.write_text("VALUE = 1\n", encoding="utf-8")
 
         def git(*args):
-            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            subprocess.run(
+                ["git", "-c", f"core.hooksPath={os.devnull}", "-C", str(repo), *args],
+                check=True, capture_output=True, env=env,
+            )
 
         git("init", "-q")
         git("add", "evaluation")
@@ -567,6 +580,10 @@ class PackageResultsTests(FixtureCase):
                 (cache / "module.cpython-313.pyc").write_bytes(b"cache")
             (module.parent / "stray.pyc").write_bytes(b"cache")
             self.assertIs(pr.harness_revision()["harness_dirty"], False)
+            requirements = repo / "requirements.txt"
+            requirements.write_text("example==1\n", encoding="utf-8")
+            self.assertIs(pr.harness_revision()["harness_dirty"], True)
+            requirements.unlink()
             # Anything else that is new or changed still counts.
             other = module.parent / "other.py"
             other.write_text("VALUE = 2\n", encoding="utf-8")
@@ -574,6 +591,21 @@ class PackageResultsTests(FixtureCase):
             other.unlink()
             module.write_text("VALUE = 3\n", encoding="utf-8")
             self.assertIs(pr.harness_revision()["harness_dirty"], True)
+
+    def test_export_lock_refuses_fifo(self):
+        self.out.mkdir(exist_ok=True)
+        os.mkfifo(self.out / pr.EXPORT_LOCK_NAME)
+        with self.assertRaisesRegex(pr.PackageError, "not a regular file"):
+            pr.hold_export_lock(self.out)
+
+    def test_export_lock_refuses_dangling_link(self):
+        outside = self.tmp / "unexpected"
+        self.out.mkdir(exist_ok=True)
+        (self.out / pr.EXPORT_LOCK_NAME).symlink_to(outside)
+        with self.assertRaises(pr.PackageError):
+            with pr.hold_export_lock(self.out):
+                self.fail("followed export lock symlink")
+        self.assertFalse(outside.exists())
 
     def test_manifest_names_excluded_files_without_their_error_text(self):
         build_root(self.root)
@@ -675,8 +707,6 @@ class PackageResultsTests(FixtureCase):
         with self.assertRaisesRegex(pr.PackageError, "through a link"):
             pr.apply_package(plan)
         self.assertEqual(list(outside.iterdir()), [])
-        with self.assertRaisesRegex(pr.PackageError, "through a link"):
-            pr.new_replaced_dir(self.package_dir)
 
     def test_parent_swapped_for_symlink_during_apply_is_refused_by_nofollow(self):
         build_root(self.root)
