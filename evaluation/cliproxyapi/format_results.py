@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 from . import package_results as pr
 from . import run_benchmark as rb
 from .benchmark_common import (
+    read_regular,
     EFFECTIVE_LENGTH_RATIO,
     INVALID_KINDS,
     PROFILE,
@@ -29,10 +30,10 @@ from .benchmark_common import (
     TRANSPORT,
     api_key_and_retried_refusal_counts,
     calculate_base_score,
-    calculate_effective_length,
     checkpoint_route_issue,
     context_token,
     output_cap_issue,
+    metric_issue,
     placement_issues,
     reaches,
 )
@@ -171,7 +172,9 @@ def payload_issue(
     """
     if type(entry["context_length"]) is not int or type(entry["placements"]) is not int:
         return "manifest context_length and placements must be integers"
-    if entry["suite"] in rb.SUITES and entry["context_length"] not in rb.suite_lengths(entry["suite"]):
+    if entry["suite"] not in pr.PACKAGE_SUITES:
+        return f"unsupported package suite {entry['suite']!r}"
+    if entry["context_length"] not in rb.suite_lengths(entry["suite"]):
         return f"context length {entry['context_length']} is not a length {entry['suite']} is tested at"
     expected = rb.placements_for_length(entry["context_length"])
     results = data["results"]
@@ -200,20 +203,14 @@ def payload_issue(
         return f"has {len(results)} placements, expected {expected}"
     config = data.get("model_config")
     is_gemini = isinstance(config, dict) and config.get("api_provider") == "cliproxy-gemini"
-    seen: set[int] = set()
     content_issue: str | None = None
     resolved_models: set[str] = set()
     for index, result in enumerate(results):
         if not isinstance(result, dict):
             return "a placement is not an object"
         placement_index = result.get("placement_index", index)
-        if (
-            type(placement_index) is not int
-            or not 0 <= placement_index < expected
-            or placement_index in seen
-        ):
-            return "placement indices are missing or repeated"
-        seen.add(placement_index)
+        if type(placement_index) is not int or placement_index != index:
+            return "placement indices are missing or repeated or out of order"
         if content_issue is None and (p_issues := placement_issues(result, gemini=is_gemini)):
             first = p_issues[0]
             content_issue = (
@@ -221,11 +218,11 @@ def payload_issue(
                 if first.startswith("has error=")
                 else _PLACEMENT_ISSUE_LABELS.get(first, f"a placement {first}")
             )
+        if content_issue is None and (issue := metric_issue(data, result)):
+            content_issue = f"a placement {issue}"
         resolved_model = result.get("resolved_model")
         if isinstance(resolved_model, str) and resolved_model:
             resolved_models.add(resolved_model)
-    if len(seen) != expected:
-        return "placement indices are missing or repeated"
     # The exporter's rules: a refusal is never an answer, and an open one is not complete.
     if "skipped_placements" in data:
         return "payload has unresolved provider refusals"
@@ -277,8 +274,8 @@ def payload_issue(
 def checksum_issues(package_dir: Path, manifest: dict) -> list[str]:
     """Check that SHA256SUMS lists exactly the manifest and its files, with their hashes."""
     try:
-        lines = safe_member(package_dir, pr.CHECKSUM_NAME).read_text(encoding="utf-8").splitlines()
-        manifest_sha256 = hashlib.sha256(safe_member(package_dir, pr.MANIFEST_NAME).read_bytes()).hexdigest()
+        lines = read_regular(safe_member(package_dir, pr.CHECKSUM_NAME)).decode("utf-8").splitlines()
+        manifest_sha256 = hashlib.sha256(read_regular(safe_member(package_dir, pr.MANIFEST_NAME))).hexdigest()
     except (OSError, UnicodeError, ValueError) as error:
         return [f"{pr.CHECKSUM_NAME}: {error}"]
     listed = dict(reversed(line.split("  ", 1)) for line in lines if "  " in line)
@@ -297,6 +294,13 @@ def manifest_type_issues(manifest: dict) -> list[str]:
         for key in ("id", "display_name")
         if not isinstance(model[key], str)
     ]
+    if not isinstance(manifest["package"], str) or not manifest["package"].strip():
+        issues.append("manifest.package must be a nonempty string")
+    if isinstance(model["id"], str) and model["id"] in rb.MODEL_VARIANTS:
+        spec = rb.MODEL_VARIANTS[model["id"]]
+        for field in ("display_name", "context_window"):
+            if model[field] != spec[field]:
+                issues.append(f"manifest.model.{field} disagrees with the registry")
     if type(model["context_window"]) is not int or model["context_window"] <= 0:
         issues.append("manifest.model.context_window is not a positive integer")
     issues += [
@@ -333,7 +337,7 @@ def load_package(manifest_path: Path, errors: list[str]) -> dict | None:
     """Return a verified package, or None after recording why it was rejected."""
     package_dir = manifest_path.parent
     try:
-        manifest = json.loads(safe_member(package_dir, manifest_path.name).read_bytes())
+        manifest = json.loads(read_regular(safe_member(package_dir, manifest_path.name)))
     except (OSError, ValueError) as error:  # ValueError covers bytes that are not JSON text
         errors.append(f"{manifest_path}: unreadable manifest: {error}")
         return None
@@ -356,7 +360,7 @@ def load_package(manifest_path: Path, errors: list[str]) -> dict | None:
     expected_configs: dict[tuple[str, str, str], dict] = {}
     for entry in manifest["files"]:
         try:
-            raw = safe_member(package_dir, entry["path"], checked_dirs).read_bytes()
+            raw = read_regular(safe_member(package_dir, entry["path"], checked_dirs))
         except (OSError, ValueError) as error:
             problems.append(f"{entry['path']}: {error}")
             continue
@@ -383,7 +387,12 @@ def load_package(manifest_path: Path, errors: list[str]) -> dict | None:
         if issue:
             problems.append(f"{entry['path']}: {issue}")
             continue
-        payloads.append((entry, data))
+        # Drop response text and conversion history once validation is complete.
+        payloads.append((entry, {
+            "metrics": [result["metric"] for result in data["results"]],
+            "provenance": api_key_and_retried_refusal_counts(data["results"]),
+            "model_config": data.get("model_config"),
+        }))
     if problems:
         shown = "; ".join(problems[:5])
         more = f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""
@@ -406,7 +415,6 @@ def merge_packages(packages: list[dict], errors: list[str]) -> dict:
             {
                 "files": {},
                 "conflicting_cells": set(),
-                "packages": [],
                 "manifests": [],
                 "duplicates": 0,
             },
@@ -419,7 +427,6 @@ def merge_packages(packages: list[dict], errors: list[str]) -> dict:
             # The chart takes a condition's name and window from one manifest, so they must agree.
             errors.append(f"{condition_label(key)}: its packages describe the model differently")
         state["manifests"].append(package["manifest"])
-        state["packages"].append(package)
         for entry, data in package["payloads"]:
             identity = (entry["suite"], entry["context_length"], entry["test"], entry["haystack"])
             previous = state["files"].get(identity)
@@ -456,7 +463,7 @@ def case_scores(state: dict, suite: str, cases: list[str], errors: list[str], la
             items = [state["files"].get((suite, length, case, book)) for book in books]
             if any(item is None for item in items):
                 break
-            metrics = [result["metric"] for item in items for result in item[1]["results"]]
+            metrics = [metric for item in items for metric in item[1]["metrics"]]
             per_case[case] = sum(metrics) / len(metrics)
         if len(per_case) != len(cases):
             errors.append(f"{cell} does not match the expected cases; not scored")
@@ -465,7 +472,8 @@ def case_scores(state: dict, suite: str, cases: list[str], errors: list[str], la
     return table
 
 
-def score_table(per_case_by_length: dict, errors: list[str], cell: str) -> dict | None:
+def score_table(per_case_by_length: dict, errors: list[str], label: str, suite: str) -> dict | None:
+    cell = f"{label}: {suite}"
     if not per_case_by_length:
         return None
     per_length = {
@@ -488,7 +496,7 @@ def score_table(per_case_by_length: dict, errors: list[str], cell: str) -> dict 
     return {
         "base": base,
         "threshold": base * EFFECTIVE_LENGTH_RATIO,
-        "effective": calculate_effective_length(per_length, base),
+        "effective": rb.suite_effective_length(suite, per_length, base),
         "per_length": per_length,
     }
 
@@ -502,12 +510,15 @@ def _project_hard(full: dict, hard_cases: list[str], errors: list[str], label: s
             if length in hard_grid
         },
         errors,
-        f"{label}: hard_regular",
+        label, "hard_regular",
     )
 
 
 def score_conditions(conditions: dict, errors: list[str]) -> dict:
     full_cases = rb.expanded_case_names(rb.suite_dataset("full_regular"))
+    invariant = rb.hard_subset_invariant()
+    if not invariant["ok"]:
+        errors.append("hard/regular subset invariant failed: " + "; ".join(invariant["mismatches"]))
     hard_cases = rb.expanded_case_names(rb.suite_dataset("hard_regular"))
     cot_cases = rb.expanded_case_names(rb.suite_dataset("hard_cot"))
     scored = {}
@@ -515,11 +526,11 @@ def score_conditions(conditions: dict, errors: list[str]) -> dict:
         label = condition_label(key)
         full = case_scores(state, "full_regular", full_cases, errors, label)
         scored[key] = {
-            "full_regular": score_table(full, errors, f"{label}: full_regular"),
+            "full_regular": score_table(full, errors, label, "full_regular"),
             # Scored from the full_regular payloads, whose errors are already reported.
-            "hard_regular": _project_hard(full, hard_cases, [], label),
+            "hard_regular": _project_hard(full, hard_cases, [], label) if invariant["ok"] else None,
             "hard_cot": score_table(
-                case_scores(state, "hard_cot", cot_cases, errors, label), errors, f"{label}: hard_cot"
+                case_scores(state, "hard_cot", cot_cases, errors, label), errors, label, "hard_cot"
             ),
             "state": state,
         }
@@ -548,7 +559,7 @@ def _provenance_totals(state: dict) -> tuple[int, int]:
     """Count deduplicated API-key and retried-refusal placements across a condition's payloads."""
     api_key = retried = 0
     for _sha, data in state["files"].values():
-        a, r = api_key_and_retried_refusal_counts(data["results"])
+        a, r = data["provenance"]
         api_key += a
         retried += r
     return api_key, retried
@@ -716,7 +727,8 @@ def chart_body(scores: dict) -> list[str]:
         ]
 
     lines = [
-        f"Tested {name} up to {rb.context_token(max(main['per_length'])).upper()}",
+        f"Tested {name} up to {rb.context_token(max(main['per_length'])).upper()} (regular)"
+        + (f" and {rb.context_token(max(cot['per_length'])).upper()} (CoT)" if cot else ""),
         "",
         f"Regular: {run_settings(state, 'full_regular')}",
         f"CoT: {run_settings(state, 'hard_cot')}",
@@ -750,7 +762,9 @@ def chart_body(scores: dict) -> list[str]:
     )
     if notes:
         lines += ["", *(f"Note: {note}" for note in notes)]
-    lines += ["", "Result files:", f"[{manifest['package']}.zip](ATTACH_THE_ZIP_HERE)"]
+    packages = dict.fromkeys(item["package"] for item in state["manifests"])
+    lines += ["", "Result files:"]
+    lines.extend(f"[{package}.zip](ATTACH_THE_ZIP_HERE)" for package in packages)
     return lines
 
 
@@ -866,6 +880,12 @@ def main(argv: list[str] | None = None) -> int:
         ]
         scored = score_conditions(merge_packages(packages, errors), errors)
         if args.chart:
+            archives = {}
+            for package in packages:
+                manifest = package["manifest"]
+                name = manifest["package"]
+                if archives.setdefault(name, manifest) != manifest:
+                    errors.append(f"Distinct archives share {name}.zip. Use unique package names.")
             # The chart reads each model's reasoning mark from the registry.
             errors.extend(
                 f"{model} is not in the model registry, which --chart needs"
@@ -878,10 +898,16 @@ def main(argv: list[str] | None = None) -> int:
                 for key, scores in scored.items()
                 if scores["full_regular"] is None
             )
+            for key, scores in scored.items():
+                for suite in pr.PACKAGE_SUITES:
+                    lengths = (scores[suite] or {}).get("per_length", {})
+                    missing = [rb.context_token(n) for n in pr.required_lengths(suite) if n not in lengths]
+                    if missing:
+                        errors.append(f"{condition_label(key)} lacks {suite} lengths {', '.join(missing)} for --chart")
         sections = render(scored) if packages and not args.chart else []
         progress = live_progress(args.live_root)
     except (RuntimeError, OSError, json.JSONDecodeError) as error:
-        parser.error(str(error))
+        parser.exit(1, f"{parser.prog}: {error}\n")
     if args.live_root:
         sections.append(
             [

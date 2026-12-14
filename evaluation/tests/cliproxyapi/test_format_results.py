@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import math
 import shutil
 import unittest
@@ -167,7 +168,9 @@ class FormatResultsTests(FixtureCase):
             if entry["suite"] == "full_regular" and entry["context_length"] not in rb.BASE_LENGTHS
         )
         data = json.loads((copy / entry["path"]).read_text())
-        data["results"][0]["metric"] = 1 - data["results"][0]["metric"]
+        result = data["results"][0]
+        result["metric"] = 1 - result["metric"]
+        result["response"] = result["selected_character"] if result["metric"] else "unknown"
         replace_payload(copy, index, json.dumps(data).encode("utf-8"))
         scored, errors = self.score(self.package_dir, copy)
         self.assertTrue(any("conflicting payloads" in error for error in errors))
@@ -295,9 +298,25 @@ class FormatResultsTests(FixtureCase):
         rewrite_manifest(copy, lambda m: m["model"].update(context_window=1000))
         _scored, errors = self.score(self.package_dir, copy)
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("packages describe the model differently", errors[0])
+        self.assertIn("context_window disagrees with the registry", errors[0])
         code, out, _err = self.run_formatter("--packages", str(self.package_dir), str(copy), "--chart")
         self.assertEqual((code, out), (1, ""))
+
+    def test_effective_length_does_not_bridge_a_missing_extension(self):
+        grid = {length: {"case": 1.0} for length in pr.required_lengths("full_regular")}
+        grid[128000] = {"case": 1.0}
+        table = fr.score_table(grid, [], "fixture", "full_regular")
+        self.assertEqual(table["per_length"][128000], 1.0)
+        self.assertEqual(table["effective"], "n/a")
+
+    def test_chart_requires_both_suites_through_32k(self):
+        def remove_cot(manifest):
+            manifest["files"] = [e for e in manifest["files"] if e["suite"] != "hard_cot"]
+
+        rewrite_manifest(self.package_dir, remove_cot)
+        code, out, err = self.run_formatter("--packages", str(self.package_dir), "--chart")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("lacks hard_cot lengths", err)
 
     def test_chart_refuses_a_condition_without_regular_results(self):
         def mutate(manifest):
@@ -381,7 +400,7 @@ class FormatResultsTests(FixtureCase):
         for title, (header, count) in headers.items():
             with self.subTest(title):
                 columns = next(
-                    line for line in readme.splitlines() if line.startswith(header)
+                    line for line in readme.splitlines() if " ".join(line.split()).startswith(" ".join(header.split()))
                 ).count("|")
                 rows = section(title)
                 self.assertEqual(len(rows), count)
@@ -416,7 +435,7 @@ class FormatResultsTests(FixtureCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
             fr.main(["--live-root", str(legacy)])
-        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(caught.exception.code, 1)
         self.assertIn(f"has no {PROFILE}/cliproxy results", err.getvalue())
 
     def test_chart_needs_packages_and_no_live_root(self):
@@ -438,7 +457,9 @@ class FormatResultsTests(FixtureCase):
         shutil.copytree(self.package_dir, copy)
         manifest = json.loads((copy / pr.MANIFEST_NAME).read_text())
         data = json.loads((copy / manifest["files"][0]["path"]).read_text())
-        data["results"][0]["metric"] = 1 - data["results"][0]["metric"]
+        result = data["results"][0]
+        result["metric"] = 1 - result["metric"]
+        result["response"] = result["selected_character"] if result["metric"] else "unknown"
         replace_payload(copy, 0, json.dumps(data).encode("utf-8"))
         code, out, err = self.run_formatter(
             "--packages", str(self.package_dir), str(copy), "--chart"
@@ -466,6 +487,10 @@ class FormatResultsTests(FixtureCase):
         pristine = self.tmp / "pristine"
         shutil.copytree(self.package_dir, pristine)
         cases = {
+            "out of order": lambda: first_payload(lambda d: d["results"].reverse()),
+            "unsupported package suite": lambda: rewrite_manifest(
+                self.package_dir, lambda m: m["files"][0].update(suite="hard_regular")
+            ),
             "placement is not an object": lambda: first_payload(
                 lambda d: d["results"].__setitem__(3, None)
             ),
@@ -571,6 +596,9 @@ class FormatResultsTests(FixtureCase):
             "manifest.condition.profile 'unknown' is unknown": lambda: rewrite_manifest(
                 self.package_dir, lambda m: m["condition"].update(profile="unknown")
             ),
+            "metric inconsistent with the response": lambda: first_payload(
+                lambda data: data["results"][0].update(metric=1 - data["results"][0]["metric"])
+            ),
             "manifest.model.display_name is not a string": lambda: rewrite_manifest(
                 self.package_dir, lambda m: m["model"].update(display_name=7)
             ),
@@ -625,6 +653,31 @@ class FormatResultsTests(FixtureCase):
         self.assertTrue(any("payload is for case" in error for error in errors))
         self.assertEqual(scored, {})
 
+    def test_hard_projection_refuses_drift(self):
+        with mock.patch.object(rb, "hard_subset_invariant", return_value={"ok": False, "mismatches": ["drift"]}):
+            scored, errors = self.score(self.package_dir)
+        self.assertIsNone(scored[self.key()]["hard_regular"])
+        self.assertIn("drift", errors[0])
+
+    def test_fifo_in_package_is_rejected(self):
+        manifest = json.loads((self.package_dir / pr.MANIFEST_NAME).read_bytes())
+        member = self.package_dir / manifest["files"][0]["path"]
+        member.unlink()
+        os.mkfifo(member)
+        code, _, error = self.run_formatter("--packages", str(self.package_dir))
+        self.assertEqual(code, 1)
+        self.assertIn("regular file", error)
+
+    def test_chart_links_each_distinct_package(self):
+        scored, errors = self.score(self.package_dir)
+        self.assertEqual(errors, [])
+        scores = scored[self.key()]
+        manifests = scores["state"]["manifests"]
+        manifests.extend([{**manifests[0], "package": "extra"}, manifests[0]])
+        links = [line for line in fr.chart_body(scores) if "ATTACH_THE_ZIP_HERE" in line]
+        self.assertEqual(len(links), 2)
+        self.assertIn("[extra.zip]", links[1])
+
     def test_packages_of_different_coverage_combine(self):
         older = self.tmp / "older"
         self.root, self.out = self.tmp / "older_root", older
@@ -635,6 +688,9 @@ class FormatResultsTests(FixtureCase):
         scored, errors = self.score(older_dir, self.package_dir)
         self.assertEqual(errors, [])
         self.assertIn(64000, scored[self.key()]["hard_regular"]["per_length"])
+        code, _, err = self.run_formatter("--packages", str(older_dir), str(self.package_dir), "--chart")
+        self.assertEqual(code, 1)
+        self.assertIn("Distinct archives share", err)
 
     def test_provenance_counts_come_from_deduplicated_payloads(self):
         source = rb.expected_files(
