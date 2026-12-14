@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .benchmark_common import atomic_write_json, is_secret_key
+from .benchmark_common import atomic_write_json, is_secret_key, open_regular, read_regular
 
 ABSOLUTE_PATH_RE = re.compile(
     r"(?<![\w:])/(?:[^/\s\"']+/)*[^/\s\"']+"
@@ -31,13 +31,14 @@ STRUCTURED_FIELDS = frozenset({
 
 
 def _private_values() -> tuple[str, ...]:
-    sensitive_names = ("KEY", "TOKEN", "SECRET", "AUTH", "PASSWORD", "CREDENTIAL", "COOKIE")
+    sensitive_names = ("TOKEN", "SECRET", "AUTH", "PASSWORD", "CREDENTIAL", "COOKIE")
     values = {
         value
         for name, value in os.environ.items()
         if value
         and len(value) >= 8
-        and any(fragment in name.upper() for fragment in sensitive_names)
+        and (any(word in name.upper() for word in sensitive_names)
+             or any(part.endswith("KEY") for part in name.upper().split("_")))
     }
     return tuple(sorted(values, key=len, reverse=True))
 
@@ -156,11 +157,11 @@ class RunTelemetry:
         self.state: dict[str, Any] = self._read_persisted()
 
     def _read_persisted(self) -> dict[str, Any]:
-        if not self.status_path or not self.status_path.exists():
+        if not self.status_path:
             return {}
         try:
-            existing = json.loads(self.status_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
+            existing = json.loads(read_regular(self.status_path))
+        except (FileNotFoundError, ValueError, RecursionError):
             return {}
         if (
             isinstance(existing, dict)
@@ -192,13 +193,21 @@ class RunTelemetry:
         )
 
     def update(self, state: str | None = None, **fields: Any) -> dict:
+        persisted = self._read_persisted()
         payload = {
             **self.state,
-            **self._read_persisted(),
+            **persisted,
             **self.base,
             **sanitize_value(fields),
             "updated_unix": time.time(),
         }
+        # The connector, worker and parent report the same failure in succession.
+        # Keep the first specific diagnosis when the parent sees only an exit code.
+        previous = persisted if state == "failed" else {}
+        if previous.get("state") in ("quota_wait_exceeded", "service_wait_exceeded", "failed"):
+            state = previous["state"]
+            if previous.get("error_type"):
+                payload["error_type"] = previous["error_type"]
         if state is not None:
             payload["state"] = sanitize_string(state, redact_user=False)
         self.state = payload
@@ -227,9 +236,6 @@ class RunTelemetry:
             )
             + "\n"
         ).encode("utf-8")
-        descriptor = os.open(self.event_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        try:
-            os.fchmod(descriptor, 0o600)
-            os.write(descriptor, encoded)
-        finally:
-            os.close(descriptor)
+        with open_regular(self.event_path, "ab") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(encoded)

@@ -34,13 +34,17 @@ from .benchmark_common import (
     atomic_write_json,
     calculate_base_score,
     calculate_effective_length,
+    checkpoint_matches,
     checkpoint_route_issue,
+    open_regular,
+    read_regular,
     context_label,
     context_token,
     fits_context_window,
     is_secret_key,
     open_refusals,
     output_cap_issue,
+    metric_issue,
     placement_issues,
     public_model_config,
     result_hash,
@@ -114,8 +118,12 @@ SUITES = {
 
 
 def load_json(path: Path):
-    with path.open(encoding="utf-8") as file:
-        return json.load(file)
+    return json.loads(read_regular(path))
+
+
+def load_input(path: Path):
+    # Shared corpus files and registry inputs can be symlinks. Run outputs cannot.
+    return load_json(path.resolve())
 
 
 def require_keys(entry, keys: Iterable[str], label: str) -> None:
@@ -128,7 +136,7 @@ def require_keys(entry, keys: Iterable[str], label: str) -> None:
 
 
 def load_registry(path: Path = REGISTRY_PATH) -> tuple[dict, dict[str, dict]]:
-    raw = load_json(path)
+    raw = load_input(path)
     require_keys(
         raw,
         ("cliproxy_version_policy", "transport_templates", "control_profiles", "model_families", "transport_bindings"),
@@ -285,10 +293,10 @@ def suite_templates(suite: str) -> frozenset[str]:
 
 
 def build_hard_cot() -> list[dict]:
-    hard = load_json(official_needle_path("needle_set_hard.json"))
+    hard = load_input(official_needle_path("needle_set_hard.json"))
     cot_by_id = {
         entry["id"]: entry
-        for entry in load_json(official_needle_path("needle_set_w_CoT.json"))
+        for entry in load_input(official_needle_path("needle_set_w_CoT.json"))
     }
     generated = []
     for entry in hard:
@@ -318,7 +326,7 @@ def _file_sig(path: Path) -> tuple[Path, int, int]:
 def _cached_suite_dataset(
     name: str, sigs: tuple[tuple[Path, int, int], ...]
 ) -> tuple[dict, ...]:
-    return tuple(build_hard_cot() if name == "hard_cot" else load_json(sigs[0][0]))
+    return tuple(build_hard_cot() if name == "hard_cot" else load_input(sigs[0][0]))
 
 
 def suite_dataset(name: str) -> list[dict]:
@@ -401,13 +409,7 @@ def requires_reasoning(model_id: str) -> bool:
 
 def suite_reasoning_config(model: dict, suite: str) -> dict:
     policy = _raw_reasoning_policy(model, suite)
-    config = {
-        "reasoning_state": policy["reasoning_state"],
-        "reasoning_class": policy["reasoning_class"],
-        "reasoning_control": policy["reasoning_control"],
-        "reasoning_disable_supported": policy["reasoning_disable_supported"],
-        "effective_effort": policy["effort_label"],
-    }
+    config = {"reasoning_class": policy["reasoning_class"]}
     for key in (
         "effort",
         "thinking_level",
@@ -582,23 +584,6 @@ _PRIVATE_METADATA_SKIP_KEYS = frozenset(
 )
 
 
-def _contains_private_metadata(value, path: tuple[str, ...] = ()):
-    """Yield where a result holds a secret key or a home path; answers and prompts are not searched."""
-    if isinstance(value, dict):
-        for key, child in value.items():
-            kind = _private_key_kind(key)
-            if kind == 2:
-                yield ".".join((*path, key))
-            elif kind == 1:
-                continue
-            yield from _contains_private_metadata(child, (*path, key))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            yield from _contains_private_metadata(child, (*path, str(index)))
-    elif isinstance(value, str) and ABSOLUTE_HOME_RE.search(value):
-        yield ".".join(path)
-
-
 _SCALAR_TYPES = frozenset({int, float, bool, type(None)})
 
 
@@ -611,7 +596,7 @@ def _private_key_kind(key: str) -> int:
 
 
 def _has_private_metadata(value) -> bool:
-    """Fast boolean check matching any(_contains_private_metadata(value))."""
+    """Check for secret keys and private paths outside answer and prompt fields."""
     stack = [value]
     while stack:
         current = stack.pop()
@@ -857,6 +842,9 @@ def _result_issues(data: dict, *, job: dict, partial: bool, path: Path | None = 
             all_dicts = False
             issues.append(f"placement {index} is not an object")
             continue
+        if partial and len(results) < expected_count and "placement_index" not in result:
+            issues.append("sparse checkpoint is missing a placement index")
+            continue
         placement_index = result.get("placement_index", index)
         if type(placement_index) is not int or not 0 <= placement_index < expected_count:
             issues.append(f"invalid placement index {placement_index!r}")
@@ -866,6 +854,8 @@ def _result_issues(data: dict, *, job: dict, partial: bool, path: Path | None = 
             continue
         seen.add(placement_index)
         out_of_order = out_of_order or placement_index != index
+        if issue := metric_issue(data, result):
+            issues.append(f"placement {placement_index} {issue}")
         for issue in placement_issues(result, gemini=is_gemini):
             issues.append(f"placement {placement_index} {issue}")
         resolved_model = result.get("resolved_model")
@@ -926,18 +916,6 @@ def inspect_result(path: Path, job: dict) -> tuple[str, list[str], int, int]:
     return _read_and_classify(path, job)[:4]
 
 
-_DEFAULT_CLASSIFY_RESULT = classify_result
-_DEFAULT_INSPECT_RESULT = inspect_result
-
-
-def _classify_with_data(path: Path, job: dict) -> tuple[str, list[str], int, dict | None]:
-    if classify_result is _DEFAULT_CLASSIFY_RESULT and inspect_result is _DEFAULT_INSPECT_RESULT:
-        kind, issues, placements, _refused, data = _read_and_classify(path, job)
-        return kind, issues, placements, data
-    kind, issues, placements = classify_result(path, job)
-    return kind, issues, placements, load_json(path) if kind == "canonical" else None
-
-
 def _read_and_classify(path: Path, job: dict) -> tuple[str, list[str], int, int, dict | None]:
     # A worker writes the result before it removes the checkpoint, so when neither the result
     # nor the checkpoint opens, the result is read again in case it was promoted in between.
@@ -951,13 +929,20 @@ def _read_and_classify(path: Path, job: dict) -> tuple[str, list[str], int, int,
         break
     else:
         return "missing", [], 0, 0, None
+    return classify_data(path, job, data, is_partial=candidate != path)
+
+
+def classify_data(path: Path, job: dict, data, *, is_partial: bool = False):
+    """Classify the already decoded bytes that will be scored or exported."""
     if not isinstance(data, dict):
         return "erroneous", ["result is not a JSON object"], 0, 0, None
-    is_partial = candidate != path
     issues = _result_issues(data, job=job, partial=is_partial, path=path)
-    # Beside a valid result, a partial is a leftover checkpoint that the next run removes.
-    if issues and not is_partial and partial_path(path).exists():
-        return "conflicting", ["canonical and partial files both exist", *issues], 0, 0, data
+    if not is_partial and os.path.lexists(partial := partial_path(path)):
+        try:
+            if issues or not checkpoint_matches(path, partial):
+                return "conflicting", ["canonical and partial files both exist", *issues], 0, 0, data
+        except OSError as error:
+            return "erroneous", [str(error)], 0, 0, data
     if issues:
         if any("empty response" in issue for issue in issues):
             kind = "empty"
@@ -981,10 +966,12 @@ def workload(jobs: list[dict], results_root: Path) -> dict:
     total_calls = remaining_calls = refused_calls = target_input = 0
     details = []
     promotable = collections.Counter()
+    pending_jobs = []
+    retry_jobs = []
     for job in jobs:
         expected_placements = placements_for_length(job["length"])
         calls = expected_request_count(job)
-        job_remaining = 0
+        job_remaining = job_refused = 0
         for path in expected_files(job, results_root):
             kind, issues, placements, refused = inspect_result(path, job)
             counts[kind] += 1
@@ -998,9 +985,14 @@ def workload(jobs: list[dict], results_root: Path) -> dict:
                     # Every placement is answered; only a worker's promotion is left.
                     promotable[len(details)] += 1
             job_remaining += expected_placements - placements if kind == "partial" else expected_placements
-            refused_calls += refused
+            job_refused += refused
             if refused:
                 refused_by_path[path] = refused
+        if job_remaining > job_refused:
+            pending_jobs.append(job)
+        if job_refused:
+            retry_jobs.append(job)
+        refused_calls += job_refused
         total_calls += calls
         remaining_calls += job_remaining
         target_input += job_remaining * job["length"]
@@ -1016,6 +1008,8 @@ def workload(jobs: list[dict], results_root: Path) -> dict:
         "pending_calls": remaining_calls - refused_calls,
         "target_input": target_input,
         "details": details,
+        "pending_jobs": pending_jobs,
+        "retry_jobs": retry_jobs,
         "promotable_files": sum(promotable.values()),
         "promotable_jobs": [jobs[index] for index in sorted(promotable)],
     }
@@ -1077,16 +1071,12 @@ def build_model_config(
 ) -> dict:
     spec = MODEL_VARIANTS[model_name]
     reasoning_config = suite_reasoning_config(spec, suite)
-    # Only the settings that reach the provider are recorded.
+    # Record the requested settings. The proxy may transform them downstream.
     sampling = reasoning_config.get("sampling_controls") is True
     config = {
         "model": spec["model"],
         "benchmark_model_id": model_name,
-        "requested_model": spec["model"],
-        "upstream_model": spec["upstream_model"],
         "provider_route": spec["provider_route"],
-        "provider_model_family": spec["canonical_id"],
-        "transport_binding_id": spec["binding_id"],
         "api_provider": spec["api_provider"],
         "api_key": "",
         "api_url": "",
@@ -1102,19 +1092,13 @@ def build_model_config(
         "tokenizer_type": spec["tokenizer_type"],
         "tokenizer_model": spec["tokenizer_model"],
         "token_count_scale_factor": spec["token_count_scale_factor"],
-        "provider_surface": spec["api_provider"],
         **reasoning_config,
-        "reasoning_policy": "suite_aware",
-        "benchmark_prompt_mode": SUITES[suite]["prompt_mode"],
         "protocol": PROFILE,
-        "transport": TRANSPORT,
         "client_proxy_release": (
             f"v{proxy_install[0]}"
             if proxy_install is not None
             else "externally_managed_unattested"
         ),
-        "client_proxy_version_policy": proxy_version_policy_label(),
-        "client_proxy_installation": "externally_managed",
         "status_file": str(status_file),
     }
     if proxy_install is not None:
@@ -1217,11 +1201,9 @@ def hold_writer_locks(jobs: list[dict], results_root: Path):
         for model in sorted({job["model"] for job in jobs}):
             path = writer_lock_path(results_root, model)
             path.parent.mkdir(parents=True, exist_ok=True)
-            # Append mode, so a link at this path cannot erase what it points to.
-            lock = path.open("ab")
+            lock = open_regular(path, "ab")
             locks[model] = lock
-            # writer_is_active holds the lock for an instant, while a run or an export holds it
-            # throughout, so one short wait tells them apart.
+            # Allow a short-lived reader to release its shared lock.
             for wait in (WRITER_PROBE_WAIT_SECONDS, None):
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1251,7 +1233,7 @@ def hold_off_writers(results_root: Path, models: Iterable[str]):
     try:
         for model in sorted(set(models)):
             try:
-                lock = writer_lock_path(results_root, model).open("rb")
+                lock = open_regular(writer_lock_path(results_root, model))
             except FileNotFoundError:
                 absent.append(model)
                 continue
@@ -1266,20 +1248,6 @@ def hold_off_writers(results_root: Path, models: Iterable[str]):
     finally:
         for lock in held:
             lock.close()
-
-
-def writer_is_active(results_root: Path, model: str) -> bool:
-    """Return whether a run holds this model's writer lock, without creating the lock file."""
-    try:
-        lock = writer_lock_path(results_root, model).open("rb")
-    except FileNotFoundError:
-        return False
-    with lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-    return False
 
 
 # The worker's arguments after the interpreter's, run from EVALUATION_DIR.
@@ -1336,10 +1304,11 @@ def run_worker(command: list[str], env: dict, lock=None) -> int:
         nonlocal interrupts
         interrupts += 1
 
-    previous = signal.getsignal(signal.SIGINT)
-    if previous is not signal.SIG_IGN:
-        signal.signal(signal.SIGINT, count_interrupt)
+    previous = {}
     try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                previous[sig] = signal.signal(sig, count_interrupt)
         worker = subprocess.Popen(
             command,
             cwd=EVALUATION_DIR,
@@ -1366,7 +1335,8 @@ def run_worker(command: list[str], env: dict, lock=None) -> int:
                 worker.kill()
                 worker.wait()
     finally:
-        signal.signal(signal.SIGINT, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     if interrupts:
         raise KeyboardInterrupt
     return worker.returncode
@@ -1382,21 +1352,20 @@ def run_jobs(
     route_attestation: dict | None = None,
     writer_locks: dict | None = None,
     retry_refusals: bool = False,
+    selected_jobs: list[dict] | None = None,
 ) -> str:
     """Run each job in a worker process.
 
     writer_locks: hold_writer_locks' files. A worker inherits its model's, so the lock
     stays held while the worker runs even if this process dies.
+    selected_jobs: include skipped refusal-only jobs in the final counts.
     retry_refusals: send placements a provider refused before; otherwise they stay open.
     """
     run_id = validate_run_id(run_id or generate_run_id())
     results_root.mkdir(parents=True, exist_ok=True)
-    telemetries = {}
     print(f"Run ID: {run_id}")
-    for job in jobs:
-        model = job["model"]
-        if model in telemetries:
-            continue
+
+    def start_model(model):
         status_file, event_log_file = run_metadata_paths(results_root, run_id, model)
         telemetry = RunTelemetry(
             status_file=status_file,
@@ -1425,18 +1394,42 @@ def run_jobs(
             runner_pid=os.getpid(),
             concurrency=concurrency,
         )
-        telemetries[model] = telemetry
-        print(f"Event log ({job['model']}): {event_log_file}")
+        print(f"Event log ({model}): {event_log_file}")
+        return telemetry
+
+    def finish_model(model, telemetry):
+        # A run that leaves refused placements open has not finished the benchmark.
+        selection = [job for job in selected_jobs or jobs if job["model"] == model]
+        refused = workload(selection, results_root)["refused_calls"]
+        state = "finished_with_refusals" if refused else "finished"
+        telemetry.update(
+            state=state,
+            runner_pid=os.getpid(),
+            current_result=None,
+            missing_placements=[],
+            error_type=None,
+            failure_stage=None,
+            refused_calls=refused,
+        )
+        telemetry.event(f"run_{state}", runner_pid=os.getpid(), refused_calls=refused)
+        if refused:
+            print(f"{model}: {refused:,} provider refusals {REFUSAL_HINT}")
 
     with tempfile.TemporaryDirectory(prefix="nolima-benchmark-") as name:
         temporary = Path(name)
         env = worker_environment(os.environ)
         env["NOLIMA_PROVIDER_CONCURRENCY"] = str(concurrency)
-        current_job: dict | None = None
+        telemetry = None
+        model = None
         try:
             for job in jobs:
-                current_job = job
-                telemetry = telemetries[job["model"]]
+                # build_jobs groups jobs by model. Publish only the model actually running.
+                if job["model"] != model:
+                    if telemetry is not None:
+                        finish_model(model, telemetry)
+                        telemetry = None
+                    model = job["model"]
+                    telemetry = start_model(model)
                 telemetry.update(
                     state="dispatching",
                     runner_pid=os.getpid(),
@@ -1473,9 +1466,10 @@ def run_jobs(
                     f">>> DONE  {job['model']} {job['suite']} "
                     f"{context_token(job['length'])}"
                 )
+            if telemetry is not None:
+                finish_model(model, telemetry)
         except BaseException as error:
-            if current_job is not None:
-                telemetry = telemetries[current_job["model"]]
+            if telemetry is not None:
                 failure = failure_fields(error)
                 telemetry.update(
                     state="failed",
@@ -1488,22 +1482,6 @@ def run_jobs(
                     **failure,
                 )
             raise
-    for model, telemetry in telemetries.items():
-        # A run that leaves refused placements open has not finished the benchmark.
-        refused = workload([job for job in jobs if job["model"] == model], results_root)["refused_calls"]
-        state = "finished_with_refusals" if refused else "finished"
-        telemetry.update(
-            state=state,
-            runner_pid=os.getpid(),
-            current_result=None,
-            missing_placements=[],
-            error_type=None,
-            failure_stage=None,
-            refused_calls=refused,
-        )
-        telemetry.event(f"run_{state}", runner_pid=os.getpid(), refused_calls=refused)
-        if refused:
-            print(f"{model}: {refused:,} provider refusals {REFUSAL_HINT}")
     return run_id
 
 
@@ -1550,7 +1528,7 @@ def validate_selection(
             if path in seen_paths:
                 continue
             seen_paths.add(path)
-            kind, issues, _placements, data = _classify_with_data(path, job)
+            kind, issues, _placements, _, data = _read_and_classify(path, job)
             counts[kind] += 1
             if kind == "canonical" and data is not None and (found := prompt_size_jumps(data)):
                 jumps[job["model"]] += found
@@ -1667,6 +1645,16 @@ def status_is_active(run_state: dict) -> bool:
     )
 
 
+def covers_job(state: dict, job: dict) -> bool:
+    selected = state.get("selected_jobs")
+    if state.get("model") != job["model"] or not isinstance(selected, list):
+        return False
+    suites = [job["suite"]]
+    if job["suite"] == "hard_regular":
+        suites.append("full_regular")
+    return any({"suite": suite, "length": job["length"]} in selected for suite in suites)
+
+
 def checkpoint_states(
     jobs: list[dict],
     results_root: Path,
@@ -1701,8 +1689,7 @@ def checkpoint_states(
             model_statuses = [
                 state
                 for state in active_by_model[job["model"]]
-                if isinstance(selected := state.get("selected_jobs"), list)
-                and {"suite": job["suite"], "length": job["length"]} in selected
+                if covers_job(state, job)
             ]
             if any(state.get("current_result") == result_id for state in model_statuses):
                 states["active"] += 1
@@ -1745,7 +1732,10 @@ def status(jobs: list[dict], results_root: Path, run_id: str | None = None) -> N
     print(f"Files: {dict(report['counts'])}")
     models = sorted({job["model"] for job in jobs})
     run_states = read_statuses(results_root, models, run_id)
-    active = [run_state for run_state in run_states if status_is_active(run_state)]
+    active = [
+        state for state in run_states
+        if status_is_active(state) and any(covers_job(state, job) for job in jobs)
+    ]
     checkpoints = checkpoint_states(jobs, results_root, active, partial_info=report["partials"])
     if checkpoints:
         print(f"Checkpoint files: {dict(checkpoints)}")
@@ -1770,7 +1760,21 @@ def status(jobs: list[dict], results_root: Path, run_id: str | None = None) -> N
     to_send = report["pending_calls"] + sum(
         refusals_to_retry(run_state, report["refused_by_path"], results_root) for run_state in active
     )
-    if rates:
+    uncovered = any(
+        not any(covers_job(state, job) for state in active)
+        for job in report["pending_jobs"]
+    )
+    # Refusals recorded during this run are counted across all its jobs. A narrower
+    # view cannot tell which of its open refusals have already been retried.
+    if report["refused_calls"] and any(
+        state.get("retry_refusals") and state.get("refused_this_run") and any(
+            not any(job["model"] == state["model"] and job["suite"] == selected.get("suite")
+                    and job["length"] == selected.get("length") for job in jobs)
+            for selected in state["selected_jobs"] if isinstance(selected, dict)
+        ) for state in active
+    ):
+        print("ETA: unavailable for a subset of a run retrying refusals")
+    elif rates and not uncovered and len(rates) == len(active):
         combined_rate = sum(rates)
         seconds = to_send / combined_rate
         print(
@@ -1780,7 +1784,9 @@ def status(jobs: list[dict], results_root: Path, run_id: str | None = None) -> N
     elif not to_send:
         print("ETA: nothing left to send")
     elif not active:
-        print("ETA: no active run")
+        print("ETA: no active run for this selection")
+    elif uncovered:
+        print("ETA: some pending jobs have no active run")
     else:
         print("ETA: unavailable until the runner records a recent completion rate")
 
@@ -1804,7 +1810,7 @@ def case_tier_score(
             case,
             book,
         )
-        kind, issues, _placements, data = _classify_with_data(path, job)
+        kind, issues, _placements, _, data = _read_and_classify(path, job)
         if kind != "canonical" or data is None:
             raise RuntimeError(f"Cannot summarize {path}: {kind}: {'; '.join(issues)}")
         metrics.extend(result["metric"] for result in data["results"])
@@ -1841,7 +1847,7 @@ def hard_length_coverage(
             for book in books:
                 path = result_path(results_root, prompt_mode, model, length, case, book)
                 if scores_out is not None:
-                    kind, issues, _, data = _classify_with_data(path, job)
+                    kind, issues, _, _, data = _read_and_classify(path, job)
                 else:
                     kind, issues, _ = classify_result(path, job)
                     data = None
@@ -1851,13 +1857,11 @@ def hard_length_coverage(
                     continue
                 if kind in ("missing", "partial"):
                     complete = False
-                    break
+                    continue
                 raise RuntimeError(
                     f"Cannot summarize {path}: {kind}: {'; '.join(issues)}"
                 )
-            if not complete:
-                break
-            if scores_out is not None:
+            if complete and scores_out is not None:
                 length_scores[case] = sum(metrics) / len(metrics)
         if complete:
             covered.append(length)
@@ -1866,6 +1870,14 @@ def hard_length_coverage(
         else:
             skipped.append(length)
     return covered, skipped
+
+
+def suite_effective_length(suite: str, scores: dict[int, float], base: float) -> str:
+    """Require uninterrupted coverage from 1K through the last reported column."""
+    last = max(scores, default=0)
+    if last < 1000 or any(n not in scores for n in suite_lengths(suite) if 1000 <= n <= last):
+        return "n/a"
+    return calculate_effective_length(scores, base)
 
 
 def compute_suite_table(
@@ -1877,17 +1889,20 @@ def compute_suite_table(
 ) -> dict:
     """Compute the base/threshold/effective-length/per-length figures for a suite.
 
-    Non-hard suites need every requested length canonical and take the base over
-    250/500/1K. Hard suites are scored from the shared ``regular`` tree over
-    whatever lengths are fully present.
+    Hard suites report only complete requested lengths. Their baseline still
+    requires all three short lengths, even when those columns are hidden.
     """
     cases = expanded_case_names(suite_dataset(suite))
     cached_scores: dict[int, dict[str, float]] = {}
     if SUITES[suite]["is_hard"]:
-        covered, skipped = hard_length_coverage(
-            results_root, model, suite, requested_lengths, cloak, scores_out=cached_scores
+        requested = list(requested_lengths)
+        available, _ = hard_length_coverage(
+            results_root, model, suite, dict.fromkeys([*requested, *BASE_LENGTHS]), cloak,
+            scores_out=cached_scores,
         )
-        base_lengths = [length for length in BASE_LENGTHS if length in covered]
+        covered = [length for length in requested if length in available]
+        skipped = [length for length in requested if length not in available]
+        base_lengths = list(BASE_LENGTHS) if all(x in available for x in BASE_LENGTHS) else []
     else:
         covered, skipped = list(requested_lengths), []
         base_lengths = list(BASE_LENGTHS)
@@ -1905,11 +1920,12 @@ def compute_suite_table(
         for length, by_case in scores_by_length.items()
     }
     if base_lengths:
+        baseline = {**cached_scores, **scores_by_length}
         case_scores = {
             case: {
                 length: (
-                    scores_by_length[length][case]
-                    if length in scores_by_length
+                    baseline[length][case]
+                    if length in baseline
                     else case_tier_score(results_root, model, suite, length, case, cloak)
                 )
                 for length in base_lengths
@@ -1918,7 +1934,7 @@ def compute_suite_table(
         }
         base = calculate_base_score(case_scores, base_lengths)
         threshold = base * EFFECTIVE_LENGTH_RATIO
-        effective = calculate_effective_length(per_length, base)
+        effective = suite_effective_length(suite, per_length, base)
     else:
         base = None
         threshold = None
@@ -1953,13 +1969,13 @@ def summarize(
             base_cell = "n/a" if base is None else f"{base * 100:.1f}"
             threshold_cell = "n/a" if threshold is None else f"{threshold * 100:.1f}"
             print(f"\n### {MODEL_VARIANTS[model]['display_name']} — {suite} ({PROFILE})")
-            print("| Model | Base Score | Threshold | Effective Length | " + " | ".join(context_token(x).upper() for x in columns) + " |")
-            print("|---|---:|---:|---:|" + "---:|" * len(columns))
-            values = " | ".join(f"{per_length[length] * 100:.1f}" for length in columns)
-            print(
-                f"| {model} | {base_cell} | {threshold_cell} | "
-                f"{table['effective_length']} | {values} |"
-            )
+            headers = ["Model", "Base Score", "Threshold", "Effective Length"]
+            headers.extend(context_token(length).upper() for length in columns)
+            cells = [model, base_cell, threshold_cell, table["effective_length"]]
+            cells.extend(f"{per_length[length] * 100:.1f}" for length in columns)
+            print("| " + " | ".join(headers) + " |")
+            print("|---|" + "---:|" * (len(headers) - 1))
+            print("| " + " | ".join(cells) + " |")
             if table["skipped_lengths"]:
                 skipped = ", ".join(
                     context_token(length).upper() for length in table["skipped_lengths"]
@@ -2124,6 +2140,7 @@ def main(argv: list[str] | None = None) -> None:
                         f"Refusing to start with {invalid} invalid existing result files, the first "
                         f"{path}: {'; '.join(issues)}; run validate for details"
                     )
+                selected_jobs = jobs
                 to_send = report["remaining_calls"] if args.retry_policy_refusals else report["pending_calls"]
                 if to_send == 0:
                     if report["refused_calls"]:
@@ -2134,6 +2151,12 @@ def main(argv: list[str] | None = None) -> None:
                     # No provider calls are left, but finished checkpoints still need a worker,
                     # under the writer lock, to become results.
                     jobs = report["promotable_jobs"]
+                else:
+                    actionable = report["pending_jobs"] + report["promotable_jobs"]
+                    if args.retry_policy_refusals:
+                        actionable += report["retry_jobs"]
+                    keys = {(job["model"], job["suite"], job["length"]) for job in actionable}
+                    jobs = [job for job in jobs if (job["model"], job["suite"], job["length"]) in keys]
                 if not args.yes:
                     promotion = report["promotable_files"]
                     parser.error(
@@ -2148,6 +2171,7 @@ def main(argv: list[str] | None = None) -> None:
                     proxy_install=doctor_state["proxy_install"],
                     route_attestation=doctor_state["route_attestation"],
                     writer_locks=writer_locks,
+                    selected_jobs=selected_jobs,
                     retry_refusals=args.retry_policy_refusals,
                 )
         elif args.command == "status":
@@ -2165,7 +2189,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == "summarize":
             summarize(models, suites, lengths_by_suite, args.results_root, args.cloak)
     except (ValueError, RuntimeError, OSError) as error:
-        parser.error(str(error))
+        parser.exit(1, f"error: {error}\n")
 
 
 if __name__ == "__main__":

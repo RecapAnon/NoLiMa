@@ -548,10 +548,7 @@ class APIKeyContinuationTests(unittest.TestCase):
                 result = json.loads(canonical.read_text())
                 self.assertEqual(result["results"][0], original_answer)
                 self.assertEqual(len(result["results"]), 11)
-                self.assertEqual(
-                    list(runner._contains_private_metadata(result)),
-                    [],
-                )
+                self.assertFalse(runner._has_private_metadata(result))
                 self.assertEqual(result["test_hash"], saved["test_hash"])
                 self.assertFalse(partial.exists())
                 self.assertFalse(

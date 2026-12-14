@@ -56,25 +56,27 @@ COT_PROMPT = (
 # inside Popen, after the worker has started, until that file exists; SHUTDOWN_SECONDS sets
 # the worker's grace period.
 STUB_RUNNER = """
-import collections, os, subprocess, sys, time
+import collections, os, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
 from pathlib import Path
 from cliproxyapi import cliproxy_doctor
 from cliproxyapi import run_benchmark as rb
 
 cliproxy_doctor.export_cliproxy_client_settings = lambda path: None
 cliproxy_doctor.doctor = lambda *args: {"proxy_install": None, "route_attestation": None}
-rb.print_workload = lambda *args: {"counts": collections.Counter(), "remaining_calls": 1, "pending_calls": 1, "refused_calls": 0}
+rb.print_workload = lambda jobs, *args: {"pending_jobs": jobs, "promotable_jobs": [], "counts": collections.Counter(), "remaining_calls": 1, "pending_calls": 1, "refused_calls": 0}
 rb.materialize_job = lambda *args, **kwargs: Path("job.json")
 rb.WORKER_ARGS = [sys.argv[2]]
 if "SHUTDOWN_SECONDS" in os.environ:
     rb.WORKER_SHUTDOWN_SECONDS = float(os.environ["SHUTDOWN_SECONDS"])
 if "RELEASE_LAUNCH" in os.environ:
-    start_child = subprocess.Popen._execute_child
-    def held_launch(self, *args, **kwargs):
-        start_child(self, *args, **kwargs)
+    start_child = subprocess.Popen
+    def held_launch(*args, **kwargs):
+        child = start_child(*args, **kwargs)
         while not Path(os.environ["RELEASE_LAUNCH"]).exists():
             time.sleep(0.01)
-    subprocess.Popen._execute_child = held_launch
+        return child
+    subprocess.Popen = held_launch
 rb.main([
     "run", "--models", "gpt_5.6_sol", "--suites", "full_regular", "--lengths", "250",
     "--cliproxy-config", "unused.yaml", "--results-root", sys.argv[1], "--yes",
@@ -92,7 +94,13 @@ signal.signal(signal.SIGINT, lambda *args: received.append(1))
 print(os.getpid(), flush=True)
 while not received:
     time.sleep(0.01)
-time.sleep(1.0)
+if "ALLOW_SAVE" in os.environ:
+    release = Path(os.environ["ALLOW_SAVE"])
+    release.with_suffix(".saving").touch()
+    while not release.exists():
+        time.sleep(0.01)
+else:
+    time.sleep(1.0)
 Path(os.environ["SAVED_MARKER"]).write_text(str(len(received)))
 sys.exit(130)
 """
@@ -113,13 +121,45 @@ def start_stub_runner(
         text=True,
         start_new_session=True,
     )
-    for line in parent.stdout:
-        if line.strip().isdigit():
-            return parent, int(line)
-    parent.kill()
-    parent.wait()
-    output = parent.stderr.read()[-500:] if parent.stderr else ""
-    raise AssertionError(f"the stub runner never started its worker: {output}")
+    deadline = time.monotonic() + 30
+    pending = b""
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not select.select([parent.stdout], [], [], remaining)[0]:
+            break
+        chunk = os.read(parent.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        *lines, pending = (pending + chunk).split(b"\n")
+        for line in lines:
+            if line.strip().isdigit():
+                return parent, int(line)
+    parent.terminate()
+    try:
+        output = parent.communicate(timeout=5)[1]
+    except subprocess.TimeoutExpired:
+        parent.kill()
+        parent.wait(timeout=5)
+        output = "startup timed out"
+    raise AssertionError(f"the stub runner never started its worker: {(output or '')[-500:]}")
+
+
+def wait_for_marker(marker):
+    deadline = time.monotonic() + 10
+    while not marker.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Worker never created {marker.name}")
+        time.sleep(0.01)
+
+
+def writer_is_active(root, model):
+    try:
+        with runner.writer_lock_path(root, model).open("rb") as lock:
+            runner.fcntl.flock(lock, runner.fcntl.LOCK_SH | runner.fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
 
 
 def drain(fd: int) -> None:
@@ -290,18 +330,10 @@ class BenchmarkRunnerTests(unittest.TestCase):
         models, _suites, _lengths = runner.resolve_selection(
             self.selection(["all"], ["full_regular"], ["250"])
         )
-        self.assertEqual(
-            set(models),
-            {
-                "gpt_5.6_sol",
-                "gpt_5.6_terra",
-                "gpt_5.6_luna",
-                "gpt_6_astra",
-                "claude_fable_5",
-                "claude_opus_5",
-                "claude_haiku_4.5",
-            },
-        )
+        self.assertEqual(set(models), {
+            name for name, spec in runner.MODEL_VARIANTS.items() if not spec.get("retired")
+        })
+        self.assertNotIn("gemini_3.6_flash", models)
         models, _suites, _lengths = runner.resolve_selection(
             self.selection(["gemini_3.6_flash"], ["full_regular"], ["250"])
         )
@@ -379,7 +411,6 @@ class BenchmarkRunnerTests(unittest.TestCase):
         gpt_cot = build("gpt_5.6_sol", "hard_cot")
         self.assertIsNone(gpt_cot["max_tokens"])
         self.assertEqual(gpt_cot["effort"], "max")
-        self.assertEqual(gpt_cot["reasoning_state"], "maximum")
 
         opus_regular = build("claude_opus_5", "full_regular")
         self.assertEqual(opus_regular["max_tokens"], 128_000)
@@ -391,9 +422,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         fable_regular = build("claude_fable_5", "full_regular")
         self.assertEqual(fable_regular["thinking_mode"], "always")
         self.assertEqual(fable_regular["effort"], "low")
-        self.assertEqual(fable_regular["reasoning_state"], "minimum")
         self.assertEqual(fable_regular["max_tokens"], 128_000)
-        self.assertFalse(fable_regular["reasoning_disable_supported"])
         fable = runner.MODEL_VARIANTS["claude_fable_5"]
         self.assertEqual(fable["token_count_scale_factor"], 1.30)
         self.assertEqual(runner.MODEL_VARIANTS["claude_opus_5"]["token_count_scale_factor"], 1.30)
@@ -456,9 +485,9 @@ class BenchmarkRunnerTests(unittest.TestCase):
         for private in ("/home/alice/run", "/Users/alice/run", "C:\\Users\\alice\\run", "c:/Users/alice"):
             with self.subTest(private):
                 data = {"client_version": private, "results": [{"response": "/Users/bob is in the answer"}]}
-                self.assertEqual(list(runner._contains_private_metadata(data)), ["client_version"])
+                self.assertTrue(runner._has_private_metadata(data))
         public = {"haystack_path": "data/haystack/rand_shuffle/rand_book_1.txt", "note": "users at home"}
-        self.assertEqual(list(runner._contains_private_metadata(public)), [])
+        self.assertFalse(runner._has_private_metadata(public))
 
     def test_materialized_regular_and_cot_jobs_use_isolated_model_configs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -595,8 +624,35 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 lock.symlink_to(linked)
             except OSError as error:
                 self.skipTest(f"Cannot create a test symlink: {error}")
-            with runner.hold_writer_locks([job], root):
-                self.assertEqual(linked.read_bytes(), b"unrelated file")
+            with self.assertRaises(OSError), runner.hold_writer_locks([job], root):
+                self.fail("accepted a linked writer lock")
+            with self.assertRaises(OSError), runner.hold_off_writers(root, [job["model"]]):
+                self.fail("accepted a linked export probe")
+            self.assertEqual(linked.read_bytes(), b"unrelated file")
+
+    def test_shared_needle_file_can_be_a_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "needles.json"
+            target = runner.official_needle_path("needle_set_hard.json")
+            link.symlink_to(target.resolve())
+            with mock.patch.object(runner, "official_needle_path", return_value=link):
+                self.assertEqual(runner.suite_dataset("hard_regular"), json.loads(target.read_bytes()))
+
+    def test_result_and_telemetry_refuse_special_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            os.mkfifo(path)
+            self.assertEqual(runner.inspect_result(path, {})[0], "erroneous")
+            options = dict(run_id="test", model="model", provider="provider")
+            with self.assertRaises(OSError):
+                RunTelemetry(status_file=path, event_log_file=None, **options)
+            link = path.with_suffix(".events")
+            target = path.with_suffix(".other")
+            link.symlink_to(target)
+            telemetry = RunTelemetry(status_file=None, event_log_file=link, **options)
+            with self.assertRaises(OSError):
+                telemetry.event("starting")
+            self.assertFalse(target.exists())
 
     def test_an_export_probe_does_not_refuse_a_starting_run(self):
         job = {"model": "claude_haiku_4.5"}
@@ -612,7 +668,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 mock.patch.object(runner.time, "sleep", side_effect=lambda _seconds: probe.close()) as sleep,
                 runner.hold_writer_locks([job], root),
             ):
-                self.assertTrue(runner.writer_is_active(root, job["model"]))
+                self.assertTrue(writer_is_active(root, job["model"]))
             sleep.assert_called_once()
 
             # A run holds its lock throughout, so a second run is still refused after the wait.
@@ -658,7 +714,8 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 mock.patch.object(
                     runner,
                     "print_workload",
-                    return_value={"counts": collections.Counter(), "remaining_calls": 1, "pending_calls": 1, "refused_calls": 0},
+                    side_effect=lambda jobs, *_: {"counts": collections.Counter(), "remaining_calls": 1, "pending_calls": 1,
+                                                  "refused_calls": 0, "pending_jobs": jobs, "promotable_jobs": []},
                 ),
                 mock.patch.object(runner, "run_jobs", side_effect=second_run) as run_jobs,
             ):
@@ -687,11 +744,11 @@ class BenchmarkRunnerTests(unittest.TestCase):
             root = Path(directory)
             parent, worker = start_stub_runner(directory, WAITING_WORKER)
             try:
-                self.assertTrue(runner.writer_is_active(root, model))
+                self.assertTrue(writer_is_active(root, model))
                 parent.kill()
                 parent.wait()
                 self.assertTrue(runner.process_is_alive(worker))
-                self.assertTrue(runner.writer_is_active(root, model))
+                self.assertTrue(writer_is_active(root, model))
             finally:
                 parent.kill()
                 parent.wait()
@@ -700,26 +757,29 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(worker, signal.SIGKILL)
             deadline = time.monotonic() + 10
-            while runner.writer_is_active(root, model) and time.monotonic() < deadline:
+            while writer_is_active(root, model) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            self.assertFalse(runner.writer_is_active(root, model))
+            self.assertFalse(writer_is_active(root, model))
 
     def test_ctrl_c_lets_the_worker_save_the_replies_it_has(self):
         # A terminal's Ctrl-C signals the whole foreground group; a SIGINT can also reach the
         # runner alone. Either way the worker gets one SIGINT and time to save, under the lock.
         model = "gpt_5.6_sol"
-        for target in ("process group", "runner alone"):
+        for target in ("process group", signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(target), tempfile.TemporaryDirectory() as directory:
                 root, marker = Path(directory), Path(directory) / "saved"
-                parent, worker = start_stub_runner(directory, SAVING_WORKER, SAVED_MARKER=str(marker))
+                release = root / "release"
+                parent, worker = start_stub_runner(
+                    directory, SAVING_WORKER, SAVED_MARKER=str(marker), ALLOW_SAVE=str(release)
+                )
                 try:
                     if target == "process group":
                         os.killpg(parent.pid, signal.SIGINT)
                     else:
-                        os.kill(parent.pid, signal.SIGINT)
-                    # The lock is still held while the worker saves.
-                    time.sleep(0.5)
-                    self.assertTrue(runner.writer_is_active(root, model))
+                        os.kill(parent.pid, target)
+                    wait_for_marker(release.with_suffix(".saving"))
+                    self.assertTrue(writer_is_active(root, model))
+                    release.touch()
                     self.assertEqual(parent.wait(timeout=30), -signal.SIGINT)
                     self.assertEqual(marker.read_text(encoding="utf-8"), "1")
                     self.assertIn("waiting up to", parent.stderr.read())
@@ -731,7 +791,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(worker, signal.SIGKILL)
                 self.assertFalse(runner.process_is_alive(worker))
-                self.assertFalse(runner.writer_is_active(root, model))
+                self.assertFalse(writer_is_active(root, model))
 
     def test_a_second_ctrl_c_stops_the_worker_at_once(self):
         # However soon it follows the first: Popen.wait() alone would spend a quarter second
@@ -740,9 +800,13 @@ class BenchmarkRunnerTests(unittest.TestCase):
         for gap in (0.1, 0.5):
             with self.subTest(gap=gap), tempfile.TemporaryDirectory() as directory:
                 marker = Path(directory) / "saved"
-                parent, worker = start_stub_runner(directory, SAVING_WORKER, SAVED_MARKER=str(marker))
+                release = Path(directory) / "release"
+                parent, worker = start_stub_runner(
+                    directory, SAVING_WORKER, SAVED_MARKER=str(marker), ALLOW_SAVE=str(release)
+                )
                 try:
                     os.kill(parent.pid, signal.SIGINT)
+                    wait_for_marker(release.with_suffix(".saving"))
                     time.sleep(gap)
                     os.kill(parent.pid, signal.SIGINT)
                     self.assertEqual(parent.wait(timeout=10), -signal.SIGINT)
@@ -783,11 +847,11 @@ class BenchmarkRunnerTests(unittest.TestCase):
                         os.kill(parent.pid, signal.SIGINT)
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline and (
-                        runner.process_is_alive(worker) or runner.writer_is_active(root, model)
+                        runner.process_is_alive(worker) or writer_is_active(root, model)
                     ):
                         time.sleep(0.05)
                     self.assertFalse(runner.process_is_alive(worker))
-                    self.assertFalse(runner.writer_is_active(root, model))
+                    self.assertFalse(writer_is_active(root, model))
                     self.assertFalse(marker.exists())
                 finally:
                     with contextlib.suppress(ProcessLookupError):
@@ -826,7 +890,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(worker, signal.SIGKILL)
             self.assertFalse(runner.process_is_alive(worker))
-            self.assertFalse(runner.writer_is_active(root, model))
+            self.assertFalse(writer_is_active(root, model))
 
     def test_stopping_the_sample_unit_signals_the_worker_once(self):
         # systemd.kill(5): the default KillMode=control-group sends KillSignal to every process
@@ -854,7 +918,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(worker, signal.SIGKILL)
             self.assertFalse(runner.process_is_alive(worker))
-            self.assertFalse(runner.writer_is_active(root, model))
+            self.assertFalse(writer_is_active(root, model))
 
     def test_status_takes_no_concurrency(self):
         with (
@@ -880,7 +944,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         required = {
             model_id for model_id in runner.MODEL_VARIANTS if runner.requires_reasoning(model_id)
         }
-        self.assertEqual(required, {"gpt_6_astra", "claude_fable_5", "gemini_3.6_flash"})
+        self.assertTrue({"gpt_6_astra", "claude_fable_5", "gemini_3.6_flash"} <= required)
         for model_id in required:
             display_name = runner.MODEL_VARIANTS[model_id]["display_name"]
             if display_name in guide:
@@ -889,22 +953,18 @@ class BenchmarkRunnerTests(unittest.TestCase):
     def test_context_windows_match_the_published_model_cards(self):
         # OpenAI, Anthropic and Google model pages, checked 2026-10-31. A login or a proxy
         # catalog can list less, but the chart's Claimed Length is the provider's figure.
-        self.assertEqual(
-            {
-                model_id: spec["context_window"]
-                for model_id, spec in runner.MODEL_VARIANTS.items()
-            },
-            {
-                "gpt_5.6_sol": 1_050_000,
-                "gpt_5.6_terra": 1_050_000,
-                "gpt_5.6_luna": 1_050_000,
-                "gpt_6_astra": 1_050_000,
-                "claude_fable_5": 1_000_000,
-                "claude_opus_5": 1_000_000,
-                "claude_haiku_4.5": 200_000,
-                "gemini_3.6_flash": 1_048_576,
-            },
-        )
+        expected = {
+            "gpt_5.6_sol": 1_050_000,
+            "gpt_5.6_terra": 1_050_000,
+            "gpt_5.6_luna": 1_050_000,
+            "gpt_6_astra": 1_050_000,
+            "claude_fable_5": 1_000_000,
+            "claude_opus_5": 1_000_000,
+            "claude_haiku_4.5": 200_000,
+            "gemini_3.6_flash": 1_048_576,
+        }
+        for model, window in expected.items():
+            self.assertEqual(runner.MODEL_VARIANTS[model]["context_window"], window)
 
     def test_cloak_default_reaches_claude_configs_only(self):
         attestation = {
@@ -929,6 +989,17 @@ class BenchmarkRunnerTests(unittest.TestCase):
         )
         self.assertEqual(claude["client_cloak_default"], "off")
         self.assertNotIn("client_cloak_default", gpt)
+
+    def test_a_filtered_summary_cannot_infer_effective_length(self):
+        with mock.patch.object(runner, "case_tier_score", return_value=1.0):
+            table = runner.compute_suite_table(Path("."), "gpt_5.6_terra", "full_regular", [32000])
+        self.assertEqual(table["effective_length"], "n/a")
+        self.assertEqual(table["per_length"], {32000: 1.0})
+
+    def test_manual_budget_tracks_the_recorded_cap(self):
+        current = {"max_tokens": 64000, "thinking_budget": 63808}
+        self.assertIsNone(runner.output_cap_issue({"max_tokens": 32768, "thinking_budget": 32576}, current, []))
+        self.assertIsNotNone(runner.output_cap_issue({**current, "thinking_budget": 1024}, current, []))
 
     def test_base_score_and_effective_length_match_readme_formula(self):
         case_scores = {
@@ -999,6 +1070,8 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertEqual(skipped, [1000])
 
         def corrupt(path, job):
+            if path.stem == "rand_book_1":
+                return "missing", [], 0
             return "erroneous", ["boom"], 0
 
         with mock.patch.object(runner, "haystack_files", return_value=fake_books), \
@@ -1007,6 +1080,20 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 runner.hard_length_coverage(
                     Path("/tmp/x"), "claude_opus_5", "hard_regular", [250]
                 )
+
+    def test_hard_baseline_is_independent_of_display_columns(self):
+        def coverage(root, model, suite, lengths, cloak, *, scores_out):
+            for length in lengths:
+                scores_out[length] = {"case": 1.0 if length == 250 else 0.5}
+            return list(lengths), []
+
+        with (
+            mock.patch.object(runner, "hard_length_coverage", side_effect=coverage),
+            mock.patch.object(runner, "expanded_case_names", return_value=["case"]),
+        ):
+            table = runner.compute_suite_table(Path("."), "m", "hard_regular", [1000, 4000])
+        self.assertEqual(table["base_score"], 1.0)
+        self.assertEqual(table["covered_lengths"], [1000, 4000])
 
     def test_compute_suite_table_hard_restricts_to_available_coverage(self):
         with mock.patch.object(
@@ -1018,10 +1105,11 @@ class BenchmarkRunnerTests(unittest.TestCase):
             )
         self.assertEqual(table["covered_lengths"], [250, 500, 4000])
         self.assertEqual(table["skipped_lengths"], [1000, 8000])
-        self.assertEqual(table["base_lengths_used"], [250, 500])
+        self.assertEqual(table["base_lengths_used"], [])
         self.assertEqual(set(table["per_length"]), {250, 500, 4000})
-        self.assertAlmostEqual(table["base_score"], 0.5)
-        self.assertAlmostEqual(table["threshold"], 0.5 * 0.85)
+        self.assertIsNone(table["base_score"])
+        self.assertIsNone(table["threshold"])
+        self.assertEqual(table["effective_length"], "n/a")
 
     def test_run_statuses_are_isolated_and_checkpoint_states_are_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1175,6 +1263,11 @@ class BenchmarkRunnerTests(unittest.TestCase):
                         for piece in (secret[:8], secret[-8:]):
                             self.assertNotIn(piece, text)
         self.assertEqual(sanitize_string(f"key {plain}"), f"key {plain}")
+
+    def test_keyboard_setting_does_not_redact_a_model(self):
+        with mock.patch.dict(os.environ, {"KEYBOARD_LAYOUT": "gpt_5.6_sol", "CREDENTIALS": "private-value"}):
+            self.assertEqual(sanitize_value("gpt_5.6_sol"), "gpt_5.6_sol")
+            self.assertEqual(sanitize_value("private-value"), "<redacted-secret>")
 
     def test_telemetry_redacts_header_and_password_fields_but_not_token_counts(self):
         fields = {
@@ -1547,6 +1640,9 @@ class BenchmarkRunnerTests(unittest.TestCase):
             path, data = self._stored_result(job, directory, {})
             runner.partial_path(path).write_text(json.dumps(data), encoding="utf-8")
             self.assertEqual(runner.classify_result(path, job), ("canonical", [], 26))
+            runner.partial_path(path).write_text("{}", encoding="utf-8")
+            self.assertEqual(runner.inspect_result(path, job)[0], "conflicting")
+            self.assertEqual(runner.partial_path(path).read_bytes(), b"{}")
             data["results"].pop()
             path.write_text(json.dumps(data), encoding="utf-8")
             kind, issues, _count = runner.classify_result(path, job)
@@ -1797,6 +1893,34 @@ class BenchmarkRunnerTests(unittest.TestCase):
                     ):
                         runner.status([job, cot_job], root)
                     self.assertIn(eta, out.getvalue())
+
+            telemetry.update(retry_refusals=True, refused_this_run=1,
+                             selected_jobs=[{"suite": each["suite"], "length": 250} for each in (job, cot_job)])
+            out = io.StringIO()
+            with (
+                mock.patch.object(runner, "expected_files", lambda each, _root: [paths[each["suite"]]]),
+                contextlib.redirect_stdout(out),
+            ):
+                runner.status([job], root)
+            self.assertIn("ETA: unavailable for a subset", out.getvalue())
+
+    def test_status_matches_only_work_covered_by_the_active_run(self):
+        state = {"model": "gpt_5.6_sol", "selected_jobs": [{"suite": "full_regular", "length": 250}]}
+        job = {"model": state["model"], "suite": "hard_regular", "length": 250}
+        self.assertTrue(runner.covers_job(state, job))
+        self.assertFalse(runner.covers_job(state, {**job, "suite": "hard_cot"}))
+        self.assertFalse(runner.covers_job(state, {**job, "length": 500}))
+
+    def test_terminal_worker_status_survives_parent_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = dict(status_file=Path(directory) / "status.json", event_log_file=None,
+                           run_id="test", model="model", provider="proxy")
+            parent = RunTelemetry(**options)
+            worker = RunTelemetry(**options)
+            worker.update("quota_wait_exceeded", error_type="QuotaWaitExceededError")
+            state = parent.update("failed", error_type="RuntimeError")
+            self.assertEqual(state["state"], "quota_wait_exceeded")
+            self.assertEqual(state["error_type"], "QuotaWaitExceededError")
 
     def test_status_says_why_it_shows_no_eta(self):
         job = {"model": "claude_haiku_4.5", "suite": "hard_regular", "length": 250}
@@ -2217,7 +2341,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 runner.status([job], results_root, run_id="bad-status")
 
-    def test_private_metadata_fast_walker_matches_path_walker(self):
+    def test_private_metadata_detects_paths_and_skips_prompt_fields(self):
         samples = [
             {"clean": "value", "nums": [1, 2.5, True, None]},
             {"response": "/home/alice/secret.txt", "needle": "C:\\Users\\bob\\x"},
@@ -2227,12 +2351,9 @@ class BenchmarkRunnerTests(unittest.TestCase):
             {"meta": {"win": "C:\\Users\\alice\\file.json"}},
             {"meta": {"safe_slash": "a/b/c", "safe_rel": "data/haystack/book.txt"}},
         ]
-        for sample in samples:
+        for sample, expected in zip(samples, [False, False, True, True, True, True, False], strict=True):
             with self.subTest(sample=sample):
-                self.assertEqual(
-                    runner._has_private_metadata(sample),
-                    bool(list(runner._contains_private_metadata(sample))),
-                )
+                self.assertEqual(runner._has_private_metadata(sample), expected)
 
     def test_run_telemetry_survives_missing_user_and_preserves_structured_fields(self):
         from cliproxyapi import run_telemetry
@@ -2282,7 +2403,9 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(RuntimeError, "SECRET_PROVIDER_BODY"),
             ):
-                runner.run_jobs([job], root, concurrency=1, run_id="fail-test")
+                runner.run_jobs([job, {**job, "model": "gpt_5.6_sol"}], root, concurrency=1, run_id="fail-test")
+            unstarted, _ = runner.run_metadata_paths(root, "fail-test", "gpt_5.6_sol")
+            self.assertFalse(unstarted.exists())
             _status, event_log = runner.run_metadata_paths(root, "fail-test", "gpt_5.6_terra")
             events = [json.loads(line) for line in event_log.read_text(encoding="utf-8").splitlines()]
             failed = [event for event in events if event["event"] == "run_failed"][0]

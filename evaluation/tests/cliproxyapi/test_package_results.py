@@ -23,20 +23,6 @@ MODEL = "claude_haiku_4.5"
 PROFILE = "nolima_unbounded"
 
 
-def fake_classify(path: Path, job: dict) -> tuple[str, list[str], int]:
-    """Classify by presence and parseability; the real checks have their own tests."""
-    partial = rb.partial_path(path)
-    if path.exists():
-        try:
-            data = json.loads(path.read_bytes())
-        except json.JSONDecodeError as error:
-            return "erroneous", [str(error)], 0
-        return "canonical", [], len(data["results"])
-    if partial.exists():
-        return "partial", [], len(json.loads(partial.read_bytes())["results"])
-    return "missing", [], 0
-
-
 def payload(
     model: str,
     case: str,
@@ -80,6 +66,10 @@ def payload(
             for index in range(placements)
         ],
     }
+    for index, result in enumerate(data["results"]):
+        result["placement_index"] = index
+        result["selected_character"] = "Yuki"
+        result["response"] = "Yuki" if result["metric"] else "unknown"
     data["test_hash"] = rb.result_hash(data)
     return data
 
@@ -146,12 +136,9 @@ def build_root(root: Path, *, model: str = MODEL, cloak: str = "off") -> None:
 
 class FixtureCase(unittest.TestCase):
     def setUp(self):
-        for name, value in (("haystack_files", BOOKS), ("classify_result", None)):
-            patcher = (
-                mock.patch.object(rb, name, side_effect=fake_classify)
-                if value is None
-                else mock.patch.object(rb, name, return_value=value)
-            )
+        # The fixture uses a reduced corpus and checks only the packaging layer.
+        for name, value in (("haystack_files", BOOKS), ("_result_issues", [])):
+            patcher = mock.patch.object(rb, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
         patcher = mock.patch.object(
@@ -232,11 +219,10 @@ class PackageResultsTests(FixtureCase):
         # The live run-metadata tree is never written by an export.
         self.assertFalse((self.root / PROFILE / rb.RUN_METADATA_DIR).exists())
         with rb.hold_writer_locks([{"model": MODEL}], self.root):
-            self.assertTrue(rb.writer_is_active(self.root, MODEL))
-            self.assertFalse(rb.writer_is_active(self.root, "gpt_5.6_sol"))
+            with rb.hold_writer_locks([{"model": "gpt_5.6_sol"}], self.root):
+                pass
             with self.assertRaises(SystemExit):
                 self.export()
-        self.assertFalse(rb.writer_is_active(self.root, MODEL))
         self.assertEqual(self.export(), 0)
         self.assertEqual(sorted(path.name for path in self.package_dir.iterdir()), [
             pr.CHECKSUM_NAME, "cot", pr.MANIFEST_NAME, "regular",
