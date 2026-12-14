@@ -57,15 +57,14 @@ def build_tests(args):
                 tests[-1]["distractor"] = full_distractor
     return tests
 
-if __name__ == "__main__":
-    parser = ArgumentParser(description="NoLiMa Multi-setup Tester")
-    parser.add_argument('--config', action=ActionConfigFile, help='Path to a configuration YAML file.')
+
+def add_evaluation_arguments(parser):
+    """Shared inputs for the upstream CLI and the CLIProxy worker."""
     parser.add_argument("--model_name", type=str, help="Name of the model to test")
     parser.add_argument("--model_configs_dir", type=str, help="Directory containing model configurations")
     parser.add_argument('--needle_set_path', type=str, help='Path to a file containing the needle tests configuration')
     parser.add_argument('--haystack_dir', type=str, help='Directory containing the haystack files')
-    parser.add_argument("--task_template", type=str, help="Name of the model to test")
-    parser.add_argument("--use_default_system_prompt", type=bool, help="Use default system prompt")
+    parser.add_argument("--task_template", type=str, help="Task template for evaluation")
     parser.add_argument("--parent_results_dir", type=str, help="Parent directory to save results")
     parser.add_argument("--context_length", type=int, help="Context length for the needle placement")
     parser.add_argument("--document_depth_percent_min", type=float, default=0, help="Minimum document depth percentage")
@@ -76,6 +75,13 @@ if __name__ == "__main__":
     parser.add_argument("--metric", type=str, default="EM", help="Evaluation metric")
     parser.add_argument("--log_placements_dir", type=str, default="", help="Directory to save needle placements for debugging")
     parser.add_argument("--base_seed", type=int, default=42, help="Base seed for random character selection")
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description="NoLiMa Multi-setup Tester")
+    parser.add_argument('--config', action=ActionConfigFile, help='Path to a configuration YAML file.')
+    add_evaluation_arguments(parser)
+    parser.add_argument("--use_default_system_prompt", type=bool, help="Use default system prompt")
     parser.add_argument("--prevent_duplicate_tests", type=bool, default=True, help="Prevent duplicate tests")
 
     args = parser.parse_args()

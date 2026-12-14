@@ -24,6 +24,55 @@ from cliproxyapi.cliproxy_evaluate import ResumableTester
 from cliproxyapi.run_telemetry import RunTelemetry
 
 
+class StubConnector:
+    def __init__(self, **config):
+        self.SYSTEM_PROMPT = config["system_prompt"]
+        self.tokenizer_type = "fake"
+        self.tokenizer_model = "fake"
+        self.token_count_scale_factor = 1.0
+        self.client_version = "fake-1"
+        self.telemetry = None
+
+    def encode(self, text):
+        return [ord(character) for character in text]
+
+    def decode(self, tokens):
+        return "".join(chr(token) for token in tokens)
+
+    def token_count(self, text):
+        return len(text)
+
+    def recent_calls_per_second(self):
+        return None
+
+    async def aclose(self):
+        return
+
+
+class NumberedHaystack:
+    def __init__(self, path):
+        self.counter = 0
+
+    def get_hash(self):
+        return "haystack-hash"
+
+    def generate_w_needle_placement(self, **kwargs):
+        marker = self.counter
+        self.counter += 1
+        return {"text": f"PLACEMENT-{marker}", "depth": kwargs["depth"]}
+
+
+class StaticHaystack:
+    def __init__(self, path):
+        pass
+
+    def get_hash(self):
+        return "haystack-hash"
+
+    def generate_w_needle_placement(self, **kwargs):
+        return {"text": "PLACEMENT", "depth": kwargs["depth"]}
+
+
 class RecordingConnector:
     """Records each prompt; prompt "0" fails like a provider error, the others answer."""
 
@@ -110,29 +159,9 @@ class ResumableTesterTests(unittest.TestCase):
                     validate(result(cloak))
 
     def test_checkpoint_resume_requests_only_missing_placements_and_is_pii_safe(self):
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             fail_once = True
             completed_prompts = []
-
-            def __init__(self, **config):
-                self.SYSTEM_PROMPT = config["system_prompt"]
-                self.tokenizer_type = "fake"
-                self.tokenizer_model = "fake"
-                self.token_count_scale_factor = 1.0
-                self.client_version = "fake-1"
-                self.telemetry = None
-
-            def encode(self, text):
-                return [ord(character) for character in text]
-
-            def decode(self, tokens):
-                return "".join(chr(token) for token in tokens)
-
-            def token_count(self, text):
-                return len(text)
-
-            def recent_calls_per_second(self):
-                return None
 
             async def generate_response(self, **kwargs):
                 prompt = kwargs["user_prompt"]
@@ -153,21 +182,6 @@ class ResumableTesterTests(unittest.TestCase):
                     "resolved_model": "fake-resolved",
                 }
 
-            async def aclose(self):
-                return
-
-        class FakeHaystack:
-            def __init__(self, path):
-                self.counter = 0
-
-            def get_hash(self):
-                return "haystack-hash"
-
-            def generate_w_needle_placement(self, **kwargs):
-                marker = self.counter
-                self.counter += 1
-                return {"text": f"PLACEMENT-{marker}", "depth": kwargs["depth"]}
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             models = root / "models"
@@ -185,7 +199,6 @@ class ResumableTesterTests(unittest.TestCase):
                         "temperature": 0,
                         "top_p": 1,
                         "system_prompt": runner.DEFAULT_SYSTEM_PROMPT,
-                        "token_limit_enforced": True,
                         "protocol": "nolima_unbounded",
                         "protocol_disposition": "canonical_published_methodology",
                         "transport": "cliproxy",
@@ -214,7 +227,7 @@ class ResumableTesterTests(unittest.TestCase):
             }
             with (
                 mock.patch.object(cliproxy_evaluate, "CLIProxyConnector", FakeConnector),
-                mock.patch.object(async_evaluate, "BookHaystack", FakeHaystack),
+                mock.patch.object(async_evaluate, "BookHaystack", NumberedHaystack),
             ):
                 with self.assertRaisesRegex(RuntimeError, "simulated"):
                     ResumableTester(**kwargs).evaluate()
@@ -241,30 +254,10 @@ class ResumableTesterTests(unittest.TestCase):
             )
 
     def test_interruption_after_17_resumes_exactly_nine_placements(self):
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             fail_once = True
             successful = []
             resolved = "fake-resolved"
-
-            def __init__(self, **config):
-                self.SYSTEM_PROMPT = config["system_prompt"]
-                self.tokenizer_type = "fake"
-                self.tokenizer_model = "fake"
-                self.token_count_scale_factor = 1.0
-                self.client_version = "fake-1"
-                self.telemetry = None
-
-            def encode(self, text):
-                return [ord(character) for character in text]
-
-            def decode(self, tokens):
-                return "".join(chr(token) for token in tokens)
-
-            def token_count(self, text):
-                return len(text)
-
-            def recent_calls_per_second(self):
-                return None
 
             async def generate_response(self, **kwargs):
                 marker = int(
@@ -286,21 +279,6 @@ class ResumableTesterTests(unittest.TestCase):
                     "resolved_model": FakeConnector.resolved,
                 }
 
-            async def aclose(self):
-                return
-
-        class FakeHaystack:
-            def __init__(self, path):
-                self.counter = 0
-
-            def get_hash(self):
-                return "haystack-hash"
-
-            def generate_w_needle_placement(self, **kwargs):
-                marker = self.counter
-                self.counter += 1
-                return {"text": f"PLACEMENT-{marker}", "depth": kwargs["depth"]}
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             models = root / "models"
@@ -313,14 +291,10 @@ class ResumableTesterTests(unittest.TestCase):
                     "temperature": 0,
                     "top_p": 1,
                     "system_prompt": runner.DEFAULT_SYSTEM_PROMPT,
-                    "token_limit_enforced": True,
                     "protocol": "nolima_unbounded",
                     "protocol_disposition": "canonical_published_methodology",
                     "transport": "cliproxy",
                 }
-            )
-            (models / "fake.json").write_text(
-                model_config, encoding="utf-8"
             )
             (models / "fake.json").write_text(model_config, encoding="utf-8")
             book = root / "book.txt"
@@ -344,7 +318,7 @@ class ResumableTesterTests(unittest.TestCase):
             }
             with (
                 mock.patch.object(cliproxy_evaluate, "CLIProxyConnector", FakeConnector),
-                mock.patch.object(async_evaluate, "BookHaystack", FakeHaystack),
+                mock.patch.object(async_evaluate, "BookHaystack", NumberedHaystack),
             ):
                 with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
                     ResumableTester(**kwargs).evaluate()
@@ -356,6 +330,7 @@ class ResumableTesterTests(unittest.TestCase):
                 # checkpoint, and the error names both models, the file and the way out.
                 sent = list(FakeConnector.successful)
                 FakeConnector.resolved = "fake-renamed"
+                FakeConnector.concurrency = 1
                 with self.assertRaisesRegex(
                     RuntimeError,
                     "conflicting resolved model identities: the checkpoint book.partial.json "
@@ -364,6 +339,7 @@ class ResumableTesterTests(unittest.TestCase):
                 ):
                     ResumableTester(**kwargs).evaluate()
                 self.assertEqual(json.loads(partial.read_text(encoding="utf-8")), first)
+                self.assertEqual(len(FakeConnector.successful) - len(sent), 1)
                 FakeConnector.resolved, FakeConnector.successful = "fake-resolved", sent
                 before_resume = len(FakeConnector.successful)
                 kwargs["model_name"] = "fake"
@@ -381,7 +357,7 @@ class ResumableTesterTests(unittest.TestCase):
             )
 
     def test_provider_refusals_stay_incomplete_and_are_retried_only_on_request(self):
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             refused_markers = frozenset({1})
             fail_once = True
             requests = []
@@ -394,18 +370,6 @@ class ResumableTesterTests(unittest.TestCase):
                 self.token_count_scale_factor = 1.0
                 self.client_version = "fake-1"
                 self.telemetry = FakeConnector.shared_telemetry
-
-            def encode(self, text):
-                return [ord(character) for character in text]
-
-            def decode(self, tokens):
-                return "".join(chr(token) for token in tokens)
-
-            def token_count(self, text):
-                return len(text)
-
-            def recent_calls_per_second(self):
-                return None
 
             async def generate_response(self, **kwargs):
                 marker = int(kwargs["user_prompt"].split("PLACEMENT-", 1)[1].split()[0])
@@ -424,21 +388,6 @@ class ResumableTesterTests(unittest.TestCase):
                     "finish_reason": "stop",
                     "resolved_model": "fake-resolved",
                 }
-
-            async def aclose(self):
-                return
-
-        class FakeHaystack:
-            def __init__(self, path):
-                self.counter = 0
-
-            def get_hash(self):
-                return "haystack-hash"
-
-            def generate_w_needle_placement(self, **kwargs):
-                marker = self.counter
-                self.counter += 1
-                return {"text": f"PLACEMENT-{marker}", "depth": kwargs["depth"]}
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -498,7 +447,7 @@ class ResumableTesterTests(unittest.TestCase):
 
             with (
                 mock.patch.object(cliproxy_evaluate, "CLIProxyConnector", FakeConnector),
-                mock.patch.object(async_evaluate, "BookHaystack", FakeHaystack),
+                mock.patch.object(async_evaluate, "BookHaystack", NumberedHaystack),
             ):
                 # A refusal is kept while another failure stops the result.
                 with self.assertRaisesRegex(RuntimeError, "simulated outage"):
@@ -608,7 +557,7 @@ class ResumableTesterTests(unittest.TestCase):
                 tester._validate_placement({**answer, "provider_refusal": trace}, 0)
 
     def test_run_all_reuses_one_loop_and_closes_one_shared_connector(self):
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             instances = 0
             closes = 0
             loops = set()
@@ -621,18 +570,6 @@ class ResumableTesterTests(unittest.TestCase):
                 self.token_count_scale_factor = 1.0
                 self.client_version = "fake-1"
                 self.telemetry = None
-
-            def encode(self, text):
-                return [ord(character) for character in text]
-
-            def decode(self, tokens):
-                return "".join(chr(token) for token in tokens)
-
-            def token_count(self, text):
-                return len(text)
-
-            def recent_calls_per_second(self):
-                return None
 
             async def generate_response(self, **kwargs):
                 FakeConnector.loops.add(id(asyncio.get_running_loop()))
@@ -649,18 +586,6 @@ class ResumableTesterTests(unittest.TestCase):
                 FakeConnector.loops.add(id(asyncio.get_running_loop()))
                 FakeConnector.closes += 1
 
-        class FakeHaystack:
-            def __init__(self, path):
-                self.counter = 0
-
-            def get_hash(self):
-                return "haystack-hash"
-
-            def generate_w_needle_placement(self, **kwargs):
-                marker = self.counter
-                self.counter += 1
-                return {"text": f"PLACEMENT-{marker}", "depth": kwargs["depth"]}
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             models = root / "models"
@@ -675,7 +600,6 @@ class ResumableTesterTests(unittest.TestCase):
                 "temperature": 0,
                 "top_p": 1,
                 "system_prompt": runner.DEFAULT_SYSTEM_PROMPT,
-                "token_limit_enforced": True,
                 "protocol": "nolima_unbounded",
                 "protocol_disposition": "canonical_published_methodology",
                 "transport": "cliproxy",
@@ -717,7 +641,7 @@ class ResumableTesterTests(unittest.TestCase):
             ]
             with (
                 mock.patch.object(cliproxy_evaluate, "CLIProxyConnector", FakeConnector),
-                mock.patch.object(async_evaluate, "BookHaystack", FakeHaystack),
+                mock.patch.object(async_evaluate, "BookHaystack", NumberedHaystack),
                 warnings.catch_warnings(record=True) as caught,
             ):
                 warnings.simplefilter("always")
@@ -742,7 +666,7 @@ class ResumableTesterTests(unittest.TestCase):
             body={"type": "error", "error": {"type": "invalid_request_error", "message": f"bad input near {marker}"}},
         )
 
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             error = provider_error
 
             def __init__(self, **config):
@@ -753,33 +677,8 @@ class ResumableTesterTests(unittest.TestCase):
                 self.client_version = "fake-1"
                 self.telemetry = RunTelemetry.from_config(config, model="fake", provider="fake")
 
-            def encode(self, text):
-                return [ord(character) for character in text]
-
-            def decode(self, tokens):
-                return "".join(chr(token) for token in tokens)
-
-            def token_count(self, text):
-                return len(text)
-
-            def recent_calls_per_second(self):
-                return None
-
             async def generate_response(self, **kwargs):
                 raise FakeConnector.error
-
-            async def aclose(self):
-                return
-
-        class FakeHaystack:
-            def __init__(self, path):
-                pass
-
-            def get_hash(self):
-                return "haystack-hash"
-
-            def generate_w_needle_placement(self, **kwargs):
-                return {"text": "PLACEMENT", "depth": kwargs["depth"]}
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -815,7 +714,7 @@ class ResumableTesterTests(unittest.TestCase):
 
             with (
                 mock.patch.object(cliproxy_evaluate, "CLIProxyConnector", FakeConnector),
-                mock.patch.object(async_evaluate, "BookHaystack", FakeHaystack),
+                mock.patch.object(async_evaluate, "BookHaystack", StaticHaystack),
             ):
                 with self.assertRaises(anthropic.BadRequestError):
                     asyncio.run(cliproxy_evaluate.run_all(args, [test], ["a.txt"]))
@@ -833,23 +732,12 @@ class ResumableTesterTests(unittest.TestCase):
                     self.assertEqual(failures()[name]["error_type"], "ValueError")
 
     def test_conflicting_partial_fails_before_any_provider_request(self):
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             calls = 0
-
-            def __init__(self, **config):
-                self.SYSTEM_PROMPT = config["system_prompt"]
-                self.tokenizer_type = "fake"
-                self.tokenizer_model = "fake"
-                self.token_count_scale_factor = 1.0
-                self.client_version = "fake-1"
-                self.telemetry = None
 
             async def generate_response(self, **kwargs):
                 FakeConnector.calls += 1
                 raise AssertionError("provider must not be called")
-
-            async def aclose(self):
-                return
 
         class FakeHaystack:
             def __init__(self, path):
@@ -873,7 +761,6 @@ class ResumableTesterTests(unittest.TestCase):
                         "temperature": 0,
                         "top_p": 1,
                         "system_prompt": runner.DEFAULT_SYSTEM_PROMPT,
-                        "token_limit_enforced": True,
                         "protocol": "nolima_unbounded",
                         "protocol_disposition": "canonical_published_methodology",
                         "transport": "cliproxy",
@@ -913,7 +800,7 @@ class ResumableTesterTests(unittest.TestCase):
     def test_canonical_validation_rejects_partial_empty_and_wrong_order(self):
         tester = ResumableTester.__new__(ResumableTester)
         tester.document_depth_percent_intervals = 2
-        tester.model_config = {"max_tokens": 192, "token_limit_enforced": True}
+        tester.model_config = {"max_tokens": 192}
         base = {
             "value": 1,
             "results": [
@@ -1097,6 +984,25 @@ class ResumableTesterTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "checkpoint ran with"):
                     validate(current)
 
+    def test_transient_checkpoint_write_is_retried_before_propagating_error(self):
+        tester, placements = three_placement_tester()
+        write = cliproxy_evaluate.atomic_write_json
+        attempts = []
+
+        def flaky(path, data):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise OSError("transient")
+            write(path, data)
+
+        with tempfile.TemporaryDirectory() as directory:
+            partial = Path(directory) / "book.partial.json"
+            with mock.patch.object(cliproxy_evaluate, "atomic_write_json", side_effect=flaky):
+                with self.assertRaisesRegex(OSError, "transient"):
+                    asyncio.run(tester._run_missing({}, placements[1:2], {}, partial))
+            self.assertEqual(attempts, [partial, partial])
+            self.assertEqual(json.loads(partial.read_text())["results"][0]["placement_index"], 1)
+
     def test_answers_returned_before_a_failure_are_checkpointed(self):
         tester, placements = three_placement_tester()
         with tempfile.TemporaryDirectory() as directory:
@@ -1132,7 +1038,6 @@ class ResumableTesterTests(unittest.TestCase):
         }
         config = runner.build_model_config(job["model"], job["suite"], Path("status.json"))
         self.assertIsNone(config["max_tokens"])
-        self.assertFalse(config["token_limit_enforced"])
         tester = ResumableTester.__new__(ResumableTester)
         tester.model_config = config
         tester.document_depth_percent_intervals = 1
@@ -1291,45 +1196,12 @@ class ResumableTesterTests(unittest.TestCase):
         self.assertIsNone(cliproxy_evaluate.provider_model_name(None, config))
 
     def test_leftover_partial_beside_a_valid_result_is_removed(self):
-        class FakeConnector:
+        class FakeConnector(StubConnector):
             calls = 0
-
-            def __init__(self, **config):
-                self.SYSTEM_PROMPT = config["system_prompt"]
-                self.tokenizer_type = "fake"
-                self.tokenizer_model = "fake"
-                self.token_count_scale_factor = 1.0
-                self.client_version = "fake-1"
-                self.telemetry = None
-
-            def encode(self, text):
-                return [ord(character) for character in text]
-
-            def decode(self, tokens):
-                return "".join(chr(token) for token in tokens)
-
-            def token_count(self, text):
-                return len(text)
-
-            def recent_calls_per_second(self):
-                return None
 
             async def generate_response(self, **kwargs):
                 FakeConnector.calls += 1
                 return {"response": "Yuki", "finish_reason": "stop", "completion_tokens": 1}
-
-            async def aclose(self):
-                return
-
-        class FakeHaystack:
-            def __init__(self, path):
-                pass
-
-            def get_hash(self):
-                return "haystack-hash"
-
-            def generate_w_needle_placement(self, **kwargs):
-                return {"text": "PLACEMENT", "depth": kwargs["depth"]}
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1370,7 +1242,7 @@ class ResumableTesterTests(unittest.TestCase):
             canonical, partial = results / "book.json", results / "book.partial.json"
             with (
                 mock.patch.object(cliproxy_evaluate, "CLIProxyConnector", FakeConnector),
-                mock.patch.object(async_evaluate, "BookHaystack", FakeHaystack),
+                mock.patch.object(async_evaluate, "BookHaystack", StaticHaystack),
             ):
                 ResumableTester(**kwargs).evaluate()
                 saved = canonical.read_bytes()
@@ -1380,6 +1252,18 @@ class ResumableTesterTests(unittest.TestCase):
                 self.assertFalse(partial.exists())
                 self.assertEqual(canonical.read_bytes(), saved)
                 self.assertEqual(FakeConnector.calls, 2)
+
+                partial.write_bytes(b"{}")
+                with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+                    ResumableTester(**kwargs).evaluate()
+                self.assertEqual(partial.read_bytes(), b"{}")
+                partial.unlink()
+
+                partial.symlink_to(results / "absent")
+                with self.assertRaises(OSError):
+                    ResumableTester(**kwargs).evaluate()
+                self.assertTrue(partial.is_symlink())
+                partial.unlink()
 
                 # A hard kill between a write and its rename leaves the temporary file behind.
                 stale = [results / ".book.json.k1ll3d00.tmp", results / ".book.partial.json.k1ll3d01.tmp"]

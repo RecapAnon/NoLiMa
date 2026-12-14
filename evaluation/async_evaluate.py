@@ -47,16 +47,20 @@ class NoLiMa_Tester:
         metric: str = "EM",
         prevent_duplicate: bool = True,
         distractor: Union[str, None] = None,
-        api_connector: Union[APIConnector, None] = None
+        api_connector: Union[APIConnector, None] = None,
+        *,
+        model_config: Union[dict, None] = None,
+        haystack: Union[BookHaystack, None] = None,
     ) -> None:
         self.model_name = model_name
         self.model_config_path = os.path.join(model_configs_dir, model_name + ".json")
 
-        if not os.path.exists(self.model_config_path):
-            raise FileNotFoundError(f"Model configuration for {model_name} not found in {model_configs_dir}")
-        
-        with open(self.model_config_path, "r") as file:
-            self.model_config = json.load(file)
+        if model_config is None:
+            if not os.path.exists(self.model_config_path):
+                raise FileNotFoundError(f"Model configuration for {model_name} not found in {model_configs_dir}")
+            with open(self.model_config_path, encoding="utf-8") as file:
+                model_config = json.load(file)
+        self.model_config = dict(model_config)
 
         self.api_connector = api_connector if api_connector is not None else APIConnector(
             **self.model_config
@@ -88,7 +92,7 @@ class NoLiMa_Tester:
         
         self.haystack_path = haystack_path
 
-        self.haystack = BookHaystack(self.haystack_path)
+        self.haystack = haystack if haystack is not None else BookHaystack(self.haystack_path)
         
         self.results_dir = results_dir
         os.makedirs(results_dir, exist_ok=True)

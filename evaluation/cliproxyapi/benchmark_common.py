@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -115,13 +116,8 @@ def json_bytes(payload) -> bytes:
         return (json.dumps(payload, indent=2) + "\n").encode("ascii")
 
 
-def atomic_write_bytes(
-    path: Path, raw: bytes, *, mode: int | None = None, exclusive: bool = False
-) -> None:
-    """Replace path with raw in one step, so a reader never sees a partial file.
-
-    With exclusive, path must not exist yet: FileExistsError is raised instead of replacing it.
-    """
+def atomic_write_bytes(path: Path, raw: bytes) -> None:
+    """Replace path atomically so a reader never sees a partial file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -129,14 +125,7 @@ def atomic_write_bytes(
             file.write(raw)
             file.flush()
             os.fsync(file.fileno())
-        if mode is not None:
-            os.chmod(temporary_name, mode)
-        if exclusive:
-            # link() fails on an existing path, so nothing is replaced.
-            os.link(temporary_name, path)
-            os.unlink(temporary_name)
-        else:
-            os.replace(temporary_name, path)
+        os.replace(temporary_name, path)
     except BaseException:
         Path(temporary_name).unlink(missing_ok=True)
         raise
@@ -160,8 +149,34 @@ def sha256_json(value, **options) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, **options).encode("utf-8")).hexdigest()
 
 
+def open_regular(path: Path, mode: str = "rb"):
+    """Open a local result or metadata file without following a link or waiting on a FIFO."""
+    def opener(name, flags):
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(f"{name} is not a regular file")
+        return fd
+
+    return open(path, mode, opener=opener)
+
+
+def read_regular(path: Path) -> bytes:
+    with open_regular(path) as stream:
+        return stream.read()
+
+
+def checkpoint_matches(result: Path, partial: Path) -> bool:
+    """A concurrent promotion may have removed the checkpoint since the scan."""
+    try:
+        raw = read_regular(partial)
+    except FileNotFoundError:
+        return True
+    return raw == read_regular(result)
+
+
 def file_sha256(path: Path) -> str:
-    with path.open("rb") as file:
+    with open_regular(path) as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
@@ -196,6 +211,32 @@ def is_binary_metric(value: object) -> bool:
     return type(value) is int and value in (0, 1)
 
 
+def metric_issue(data: dict, result: dict) -> str | None:
+    """Check saved scores using the runner's two upstream substring metrics."""
+    metric = data.get("metric")
+    if metric not in ("contains", "lastline_contains"):
+        return None
+    response = result.get("response")
+    if not isinstance(response, str):
+        return "has an invalid response"
+    if metric == "lastline_contains":
+        response = response.strip().split("\n")[-1]
+    needle = data.get("needle")
+    if isinstance(needle, str) and "{CHAR}" in needle:
+        selected = result.get("selected_character")
+        characters = data.get("character_set")
+        if not isinstance(selected, str) or not isinstance(characters, list) or selected not in characters:
+            return "has an invalid selected character"
+        answers = [selected]
+    else:
+        answers = data.get("gold_answers")
+    if not isinstance(answers, list) or not all(isinstance(answer, str) for answer in answers):
+        return "has invalid gold answers"
+    if result.get("metric") != int(any(answer in response for answer in answers)):
+        return "has a metric inconsistent with the response"
+    return None
+
+
 def placement_issues(
     result: dict,
     *,
@@ -220,7 +261,10 @@ def placement_issues(
         )
     if gemini and (usage_issue := gemini_usage_issue(result)):
         issues.append(usage_issue)
-    if not isinstance(result.get("transport_provenance"), dict | None):
+    provenance = result.get("transport_provenance")
+    if "transport_provenance" in result and (
+        not isinstance(provenance, dict) or provenance.get("authentication") != "api_key"
+    ):
         issues.append("has malformed transport provenance")
     resolved_model = result.get("resolved_model")
     if resolved_model is not None and not isinstance(resolved_model, str):
@@ -262,6 +306,12 @@ def output_cap_issue(saved_config: dict, current_config: dict, results: list[dic
     cap. An answer cut off at the old cap might have continued, so it does not.
     """
     saved, current = saved_config.get("max_tokens"), current_config.get("max_tokens")
+    budget = current_config.get("thinking_budget")
+    if budget is not None:
+        recorded = saved_config.get("thinking_budget")
+        if (type(saved) is not int or type(recorded) is not int or recorded < 1024
+                or saved - recorded != current - budget):
+            return "saved thinking_budget does not follow max_tokens"
     if saved is None or saved == current:
         return None
     if type(saved) is not int:

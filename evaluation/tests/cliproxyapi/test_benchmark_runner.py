@@ -1342,7 +1342,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                     kind, issues, count = runner.classify_result(path, job)
                     self.assertEqual((kind, count), ("erroneous", 0))
                     self.assertTrue(issues)
-            placement = {"response": "Yuki", "metric": 1, "finish_reason": "stop"}
+            placement = {"response": "Yuki", "selected_character": "Yuki", "metric": 1, "finish_reason": "stop"}
             fields = (
                 {"model_config": "text"},
                 {"task_template": ["text"]},
@@ -1374,6 +1374,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 {
                     "placement_index": index,
                     "response": "Yuki",
+                    "selected_character": "Yuki",
                     "metric": 1,
                     "finish_reason": "end_turn",
                     "completion_tokens": 1,
@@ -2099,6 +2100,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                         "metric": 1,
                         "finish_reason": "stop",
                         "completion_tokens": 1,
+                        "selected_character": "Yuki",
                         "resolved_model": "claude-haiku",
                     }
                     for index in range(26)
@@ -2181,7 +2183,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 "eval_name": f"gpt_5.6_terra_{case}_{book}",
                 **runner.expected_identity(job, case, book, {}),
                 "results": [
-                    {"placement_index": i, "response": "Yuki", "metric": 1, "finish_reason": "stop"}
+                    {"placement_index": i, "response": "Yuki", "selected_character": "Yuki", "metric": 1, "finish_reason": "stop"}
                     for i in range(26)
                 ],
             }

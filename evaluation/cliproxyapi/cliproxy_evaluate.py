@@ -24,15 +24,18 @@ from pathlib import Path
 
 import yaml
 from async_evaluate import NoLiMa_Tester
-from run_tests import build_tests
+from run_tests import add_evaluation_arguments, build_tests
 
 from .benchmark_common import (
+    checkpoint_matches,
+    open_regular,
     TRANSPORT,
     atomic_write_json,
     checkpoint_route_issue,
     context_label,
     gemini_usage_issue,
     is_binary_metric,
+    metric_issue,
     open_refusals,
     output_cap_issue,
     placement_issues,
@@ -88,11 +91,10 @@ class ResumableTester(NoLiMa_Tester):
                 with open(os.path.join(model_configs_dir, model_name + ".json"), encoding="utf-8") as file:
                     model_config = json.load(file)
             api_connector = CLIProxyConnector(**model_config)
-        super().__init__(model_name, model_configs_dir, *args, api_connector=api_connector, **kwargs)
-        if model_config is not None:
-            self.model_config = dict(model_config)
-        if haystack is not None:
-            self.haystack = haystack
+        super().__init__(
+            model_name, model_configs_dir, *args, api_connector=api_connector,
+            model_config=model_config, haystack=haystack, **kwargs,
+        )
 
         self.public_model_config = public_model_config(self.model_config)
         self.book_name = Path(self.haystack_path).stem
@@ -157,6 +159,9 @@ class ResumableTester(NoLiMa_Tester):
         if not isinstance(results, list):
             raise RuntimeError("Saved result has no results list")
         saved = self._validate_saved_placements(results, require_complete=require_complete)
+        for index, result in saved.items():
+            if issue := metric_issue(data, result):
+                raise ValueError(f"Saved placement {index} {issue}")
         saved_config = config if isinstance(config, dict) else {}
         issue = (
             output_cap_issue(saved_config, self.model_config, results)
@@ -191,6 +196,8 @@ class ResumableTester(NoLiMa_Tester):
         for fallback_index, result in enumerate(results):
             if not isinstance(result, dict):
                 raise RuntimeError(f"Saved placement {fallback_index} is not an object")
+            if len(results) < self.document_depth_percent_intervals and "placement_index" not in result:
+                raise RuntimeError("Sparse checkpoint is missing a placement index")
             index = result.get("placement_index", fallback_index)
             if type(index) is not int or not 0 <= index < self.document_depth_percent_intervals:
                 raise RuntimeError(f"Saved result has invalid placement index {index!r}")
@@ -199,7 +206,6 @@ class ResumableTester(NoLiMa_Tester):
             if require_complete and index != fallback_index:
                 raise RuntimeError("Saved canonical placements are incorrectly ordered")
             self._validate_placement(result, index)
-            # The Gemini adapter sums these counts itself, so only a saved file can disagree.
             if gemini and (issue := gemini_usage_issue(result)):
                 raise ValueError(f"Saved placement {index} {issue}")
             if not is_binary_metric(result.get("metric")):
@@ -321,13 +327,18 @@ class ResumableTester(NoLiMa_Tester):
         # A SIGINT cancels this task only at its next await, so let one that came while the
         # placements were prepared stop the run before any request is scheduled.
         await asyncio.sleep(0)
-        tasks = [
-            asyncio.create_task(request(placement))
-            for placement in placements
+        missing = iter(
+            placement for placement in placements
             if placement["index"] not in completed and placement["index"] not in refused
-        ]
+        )
+        limit = getattr(self.api_connector, "concurrency", len(placements))
+        tasks = set()
+
+        dirty = False
 
         def save() -> None:
+            nonlocal dirty
+            dirty = True
             checkpoint = dict(base_output)
             checkpoint["results"] = [completed[key] for key in sorted(completed)]
             checkpoint.pop("skipped_placements", None)
@@ -343,6 +354,7 @@ class ResumableTester(NoLiMa_Tester):
             if len(resolved) == 1:
                 checkpoint["resolved_model"] = next(iter(resolved))
             atomic_write_json(partial, checkpoint)
+            dirty = False
 
         def progress(event: str, index: int, status_extra: dict | None = None, **fields) -> None:
             """Report a settled placement; status_extra also goes into the run's status."""
@@ -393,6 +405,9 @@ class ResumableTester(NoLiMa_Tester):
         def record(placement: dict, response: dict) -> None:
             index = placement["index"]
             self._validate_placement(response, index)
+            if self.model_config.get("api_provider") == "cliproxy-gemini":
+                if issue := gemini_usage_issue(response):
+                    raise ValueError(f"Placement {index} {issue}")
             result = dict(placement["output"])
             result.update(response)
             result["resolved_model"] = provider_model_name(
@@ -443,8 +458,16 @@ class ResumableTester(NoLiMa_Tester):
                 refuse(placement, refusal)
 
         try:
-            for future in asyncio.as_completed(tasks):
-                settle(*await future)
+            while True:
+                # Validate and save each batch of settled replies before admitting more work.
+                while len(tasks) < limit and (placement := next(missing, None)) is not None:
+                    tasks.add(asyncio.create_task(request(placement)))
+                if not tasks:
+                    break
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    settle(*task.result())
+                    tasks.remove(task)
         except BaseException:
             for task in tasks:
                 if not task.done():
@@ -460,6 +483,10 @@ class ResumableTester(NoLiMa_Tester):
                     # An answer that fails validation stays missing; the first failure is raised.
                     with contextlib.suppress(Exception):
                         settle(placement, response, refusal)
+            if dirty:
+                # Retry a transient write failure once without masking the original error.
+                with contextlib.suppress(Exception):
+                    save()
             raise
         return completed
 
@@ -487,17 +514,19 @@ class ResumableTester(NoLiMa_Tester):
         )
 
         try:
-            if results_path.exists():
-                with results_path.open(encoding="utf-8") as file:
+            if os.path.lexists(results_path):
+                with open_regular(results_path) as file:
                     existing = json.load(file)
                 self._validate_saved_result(
                     existing,
                     outputs["test_hash"],
                     require_complete=True,
                 )
-                if partial.exists():
-                    # Left by a stop between saving the result and removing its checkpoint.
-                    partial.unlink()
+                if os.path.lexists(partial):
+                    # Promotion writes the complete checkpoint before removing its sibling.
+                    if not checkpoint_matches(results_path, partial):
+                        raise RuntimeError(f"Conflicting checkpoint beside {results_path}, preserving both files")
+                    partial.unlink(missing_ok=True)
                     self._telemetry_event("leftover_partial_removed", result_id=self.result_id)
                     print(f"Removed {partial.name}, a checkpoint of the valid result beside it")
                 self._telemetry_event("result_skipped", result_id=self.result_id)
@@ -508,8 +537,8 @@ class ResumableTester(NoLiMa_Tester):
             refused = {}
             retrying = {}
             checkpoint_envelope = outputs
-            if partial.exists():
-                with partial.open(encoding="utf-8") as file:
+            if os.path.lexists(partial):
+                with open_regular(partial) as file:
                     checkpoint = json.load(file)
                 completed = self._validate_saved_result(
                     checkpoint,
@@ -625,26 +654,12 @@ def parse_args():
 
     parser = argparse.ArgumentParser(description="NoLiMa Multi-setup Tester")
     parser.add_argument("--config", type=str, help="Path to config file")
-    parser.add_argument("--model_name", type=str, help="Name of the model to test")
-    parser.add_argument("--model_configs_dir", type=str, help="Directory containing model configurations")
-    parser.add_argument("--needle_set_path", type=str, help="Path to a file containing the needle tests configuration")
-    parser.add_argument("--haystack_dir", type=str, help="Directory containing the haystack files")
-    parser.add_argument("--task_template", type=str, help="Task template for evaluation")
+    add_evaluation_arguments(parser)
     parser.add_argument(
         "--use_default_system_prompt",
         action=argparse.BooleanOptionalAction,
         help="Use default system prompt",
     )
-    parser.add_argument("--parent_results_dir", type=str, help="Parent directory to save results")
-    parser.add_argument("--context_length", type=int, help="Context length for the needle placement")
-    parser.add_argument("--document_depth_percent_min", type=float, default=0, help="Minimum document depth percentage")
-    parser.add_argument("--document_depth_percent_max", type=float, default=100, help="Maximum document depth percentage")
-    parser.add_argument("--document_depth_percent_intervals", type=int, default=35, help="Number of intervals between min and max depth")
-    parser.add_argument("--shift", type=int, default=0, help="Shift applied to the beginning of the haystack")
-    parser.add_argument("--static_depth", type=float, default=-1, help="Static depth for needle placement")
-    parser.add_argument("--metric", type=str, default="EM", help="Evaluation metric")
-    parser.add_argument("--log_placements_dir", type=str, default="", help="Directory to save needle placements for debugging")
-    parser.add_argument("--base_seed", type=int, default=42, help="Base seed for random character selection")
     parser.add_argument("--suite", type=str, default="unknown", help="Benchmark suite name")
     parser.add_argument("--prompt_mode", type=str, default="regular", help="Prompt mode (regular or cot)")
     parser.add_argument(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -17,6 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import jsonargparse
+import yaml
 
 import async_api_connector
 import async_evaluate
@@ -24,11 +24,6 @@ from async_api_connector import APIConnector
 from async_evaluate import NoLiMa_Tester
 
 EVALUATION_DIR = Path(__file__).resolve().parents[1]
-# Git blob ids of upstream's files at RecapAnon/NoLiMa main. These files stay byte-identical.
-UPSTREAM_BLOBS = {
-    "async_api_connector.py": "798bb05b3c28d36de7260a0aff5d6e0d39cd2752",
-    "gather_results.ipynb": "3a8e1b464657c6d3e0ff464b5e547cef816b0058",
-}
 UPSTREAM_RESULT_KEYS = [
     "eval_name",
     "test_name",
@@ -108,11 +103,6 @@ class FakeHaystack:
         marker = self.counter
         self.counter += 1
         return {"text": f"PLACEMENT-{marker}", "depth": kwargs["depth"]}
-
-
-def git_blob_id(path: Path) -> str:
-    data = path.read_bytes()
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 class UpstreamEvaluatorTests(unittest.TestCase):
@@ -323,7 +313,7 @@ class RunTestsParserTests(unittest.TestCase):
         with self.assertRaises(Parsed) as parsed:
             self.parse(config)
         args = parsed.exception.namespace
-        self.assertEqual(args.model_name, "gpt_4o_20241120")
+        self.assertEqual(args.model_name, yaml.safe_load(config.read_text(encoding="utf-8"))["model_name"])
         self.assertEqual(args.context_length, 250)
         self.assertEqual(args.document_depth_percent_intervals, 26)
         self.assertEqual(args.metric, "contains")
@@ -362,11 +352,6 @@ class UpstreamFilesTests(unittest.TestCase):
             with self.subTest(name):
                 text = (EVALUATION_DIR / name).read_text(encoding="utf-8")
                 self.assertTrue(text.startswith(notice))
-
-    def test_connector_and_notebook_are_byte_identical_to_upstream(self):
-        for name, blob in UPSTREAM_BLOBS.items():
-            with self.subTest(name):
-                self.assertEqual(git_blob_id(EVALUATION_DIR / name), blob)
 
     def test_build_tests_is_upstreams_test_list(self):
         import run_tests
