@@ -188,7 +188,7 @@ class CLIProxyDoctorTests(unittest.TestCase):
         self.assertFalse(config["requests"]["passthrough-headers"])
         self.assertEqual(config["oauth"]["model-alias"], doctor_module.expected_alias_section())
         self.assertEqual(
-            doctor_module.cliproxy_client_settings(config),
+            (doctor_module.cliproxy_client_url(config), doctor_module.cliproxy_client_key(config)),
             ("http://127.0.0.1:8317", "REPLACE_WITH_A_LONG_RANDOM_LOCAL_KEY"),
         )
         self.assertEqual(config["access"]["api-keys"], [doctor_module.EXAMPLE_CLIENT_KEY])
@@ -228,6 +228,15 @@ class CLIProxyDoctorTests(unittest.TestCase):
                 "last_tested": "8.0.48",
             },
         )
+
+    def test_version_probe_uses_the_hashed_file_even_without_a_directory(self):
+        binary = Path("run_tests.py")
+        directory = Path(__file__).resolve().parents[2]
+        with contextlib.chdir(directory):
+            with mock.patch.object(doctor_module.subprocess, "run") as run:
+                run.return_value = SimpleNamespace(stdout="CLIProxyAPI Version: 8.0.48,", stderr="")
+                doctor_module.verify_proxy_install(binary, hashlib.sha256(binary.read_bytes()).hexdigest())
+            self.assertEqual(run.call_args.args[0], [str(binary.resolve()), "--version"])
 
     def test_proxy_release_is_portable_and_optional_hash_is_enforced(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -290,9 +299,12 @@ class CLIProxyDoctorTests(unittest.TestCase):
                         version,
                     )
 
+    @mock.patch.dict(os.environ, {"CLIPROXY_BIN": "", "CLIPROXY_EXPECTED_SHA256": ""})
     def test_proxy_binary_can_be_discovered_from_path_or_managed_externally(self):
         with mock.patch.object(doctor_module.shutil, "which", return_value=None):
             self.assertIsNone(doctor_module.verify_proxy_install())
+            with self.assertRaisesRegex(RuntimeError, "binary"):
+                doctor_module.verify_proxy_install(expected_sha256="a" * 64)
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "cliproxyapi"
             binary.write_bytes(b"fixture")
@@ -359,7 +371,7 @@ class CLIProxyDoctorTests(unittest.TestCase):
         }
         for name, (config, expected) in cases.items():
             with self.subTest(name):
-                self.assertEqual(doctor_module.cliproxy_client_settings(config), expected)
+                self.assertEqual((doctor_module.cliproxy_client_url(config), doctor_module.cliproxy_client_key(config)), expected)
 
     def test_malformed_client_settings_are_refused_without_the_key(self):
         access = {"api-keys": ["client-secret"]}
@@ -380,7 +392,7 @@ class CLIProxyDoctorTests(unittest.TestCase):
         for config in cases:
             with self.subTest(config):
                 with self.assertRaises(RuntimeError) as caught:
-                    doctor_module.cliproxy_client_settings(config)
+                    (doctor_module.cliproxy_client_url(config), doctor_module.cliproxy_client_key(config))
                 self.assertNotIn("client-secret", str(caught.exception))
 
     def test_environment_overrides_settings_from_the_proxy_config(self):

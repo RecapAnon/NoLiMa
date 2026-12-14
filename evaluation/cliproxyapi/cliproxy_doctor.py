@@ -48,11 +48,6 @@ def load_cliproxy_config(config_path: Path) -> dict:
     return config
 
 
-def cliproxy_client_settings(config: dict) -> tuple[str, str]:
-    """Return the local URL and client key served by a v8 or v7 CLIProxy configuration."""
-    return cliproxy_client_url(config), cliproxy_client_key(config)
-
-
 def cliproxy_client_key(config: dict) -> str:
     """Return the first client key a v8 or v7 CLIProxy configuration accepts."""
     access = config.get("access", {})
@@ -716,20 +711,24 @@ def verify_proxy_install(
     binary_path: Path | None = None,
     expected_sha256: str | None = None,
 ) -> tuple[str, str] | None:
+    if expected_sha256 is None:
+        expected_sha256 = os.environ.get("CLIPROXY_EXPECTED_SHA256", "").strip() or None
     if binary_path is None:
         configured = os.environ.get("CLIPROXY_BIN", "").strip()
         discovered = (
             configured or shutil.which("cliproxyapi") or shutil.which("cli-proxy-api")
         )
         if not discovered:
+            if expected_sha256 is not None:
+                raise RuntimeError("A SHA-256 pin requires a CLIProxy binary. Set CLIPROXY_BIN.")
             return None
         binary_path = Path(discovered).expanduser()
+    # A bare name would make subprocess search PATH instead of probing the file we hash.
+    binary_path = binary_path.resolve()
     if not binary_path.is_file():
         raise RuntimeError(f"Missing CLIProxy binary: {binary_path}")
     # The pin is checked before the binary runs, so a file that fails it is never executed.
     sha256 = file_sha256(binary_path)
-    if expected_sha256 is None:
-        expected_sha256 = os.environ.get("CLIPROXY_EXPECTED_SHA256", "").strip() or None
     if expected_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
         raise RuntimeError("CLIPROXY_EXPECTED_SHA256 must contain exactly 64 hexadecimal characters")
     if expected_sha256 is not None and sha256.lower() != expected_sha256.lower():
@@ -776,13 +775,14 @@ def doctor(
     install = None
     for module in (
         "anthropic", "google.genai", "httpx", "jsonargparse", "langchain_aws", "numpy", "openai",
-        "sentencepiece", "tenacity", "tiktoken", "tqdm", "transformers", "vertexai", "yaml",
+        "sentencepiece", "tenacity", "tiktoken", "tqdm", "transformers", "vertexai.preview.tokenization", "yaml",
     ):
         try:
             importlib.import_module(module)
             print(f"OK dependency {module}")
-        except ImportError as error:
-            failures.append(f"dependency {module}: {error}")
+        except Exception as error:
+            # Incompatible generated protobuf code raises VersionError during import.
+            failures.append(f"dependency {module}: {type(error).__name__}: {error}")
     try:
         books = rb.haystack_files()
         for suite, meta in rb.SUITES.items():
