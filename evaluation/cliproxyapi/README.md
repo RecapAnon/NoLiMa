@@ -13,7 +13,7 @@ Run the commands below from the `evaluation/` folder, where `run_tests.sh` also 
 
 Install the requirements and data from the
 [main README](../../README.md#model-evaluation-instructions), and set up CLIProxyAPI as described in
-[the next section](#set-up-cliproxyapi). The runner and packaging tools require Python 3.11+ on
+[the next section](#set-up-cliproxyapi). The runner and packaging tools were tested with Python 3.11 and 3.12 on
 Linux or macOS (POSIX `fcntl` locking and process groups); the first `doctor` or `run` on Claude
 or Gemini models also downloads their Hugging Face tokenizers to your local cache. Then check the
 setup, review the workload, and run it:
@@ -51,8 +51,8 @@ about newer ones, and records the release and binary SHA-256 in each result. A r
 the release, SHA-256 and client version its checkpoint started with. Set
 `CLIPROXY_EXPECTED_SHA256` to require an exact binary, which is compared before the binary is run.
 These checks read the binary on disk, so restart the proxy service after an upgrade. When it finds no
-binary, because the proxy runs
-elsewhere, it skips these checks and records the release as `externally_managed_unattested`.
+binary and no pin was requested, it skips these checks and records the release as
+`externally_managed_unattested`. A pin requires a local binary.
 
 Keep the binary, login state, service unit and real configuration outside this repository. Copy
 `evaluation/cliproxyapi/cliproxy.example.yaml` elsewhere and authenticate one login per provider.
@@ -132,7 +132,9 @@ answers from one resolved model. Only a reply names that model, so if the provid
 under another name the run stops without adding the answer; delete the checkpoint to run the whole
 file under the model now served. The final
 result is written once every placement is ordered, nonempty and error-free. If a run stops between
-writing a result and deleting its checkpoint, the next run deletes that checkpoint; if it stops
+writing a result and deleting its checkpoint, a worker revisiting that file removes an identical
+checkpoint. A conflicting checkpoint stops preflight and leaves both files intact.
+A completed job needs no worker. If the run stops
 after the last answer but before the result is written, the next confirmed `run` writes the result
 without sending a request. `run` and each
 worker it starts hold a lock per model, so a second run of the same model is refused while other
@@ -140,7 +142,10 @@ models share the root, even if `run` itself has died. Ctrl-C stops a run without
 already received: the worker gets up to 30 seconds to save its checkpoint while the lock is still
 held, and a second Ctrl-C stops it at once. The worker runs in a process group of its own, so the
 terminal's Ctrl-C reaches `run`, which passes it on once. A confirmed `run` takes the lock before it
-reads the existing files, so they cannot change between its checks and its first request.
+reads the existing files, so another runner cannot change them during dispatch.
+SIGTERM and SIGHUP on the runner also request a graceful stop. A forced kill can leave a worker
+running. Check its PID in the run status and verify the command before sending it SIGINT.
+If the terminal uses `stty tostop`, redirect output to a file so background workers can write progress.
 `package_results.py --apply` never writes to `--results-root`: on a live run root where a model's
 `.nolima-runs/<model>.lock` already exists, it holds a shared lock across planning and publication
 so no cooperating run can start while it exports; on a root without a lock file (an immutable or
@@ -150,6 +155,9 @@ second export, anchors every directory walk and file write to `O_NOFOLLOW` direc
 so symlinks cannot redirect writes, and stops rather than replace a file that changed after the
 export was planned. It never deletes a file: the manifest and checksums a later export replaces
 move to `.replaced/<package>/` in the output directory, outside the package, and stay there.
+
+Use a trusted results directory. Keep `.nolima-runs` and its run directories as real directories.
+The runner rejects symlinks at lock, status, event and result filenames. It follows directory links.
 
 Each run writes status and event logs under `nolima_unbounded/.nolima-runs/<run-id>/`, without prompts,
 responses, credentials or local paths. A failure is logged by its error class and any HTTP status,
@@ -233,7 +241,11 @@ result files, and `format_results.py` scores runner results.
 The 10 `hard_regular` cases are an exact subset of `full_regular`, so that view is computed from the
 regular results and never run separately. `summarize --suites hard_regular --lengths standard_chart`
 prints it, and `package_results.py` refuses to package if the Hard needle set has drifted from the
-full one.
+full one. The formatter repeats that check before projecting Hard results. Hard summaries use
+all three baseline lengths even when only longer columns are selected. If any baseline length
+is incomplete, the summary shows available scores and leaves the derived statistics unavailable.
+Effective length covers the displayed lengths. A selection missing a step from 1K through its
+last displayed length shows `n/a` instead of inferring a result from a gap.
 
 Claimed Length in the tables is the context window on the provider's model card, not what a login
 allows or what was tested.
@@ -258,7 +270,9 @@ Repeat with `--apply` to write the package, and check a downloaded one with `sha
 Pass `--condition cloak_on` or `cloak_off` for Claude models and `not_applicable` for the others. A
 `cloak_on` package's name ends in `_cloak_on`.
 Every payload must record the cloak default that condition names, and none for `not_applicable`. Use
-repeatable `--note` text to record evidence and its limits.
+repeatable `--note` text to record evidence and its limits. If a hard stop leaves temporary files
+in a package, export to a fresh output directory. The exporter refuses unexpected files to protect
+other data.
 
 `format_results.py` prints the tables from verified packages, and `--live-root` adds an unscored
 in-progress section:
@@ -290,13 +304,14 @@ Models marked † go on the chart with that mark.
    (`zip -Xqr results_<model>_nolima_unbounded_cliproxy.zip results_<model>_nolima_unbounded_cliproxy`),
    verify `sha256sum -c SHA256SUMS` and scan the package for any unintended local paths or personal
    identifiers before attaching it to the pull request. `--chart` also prints the pull-request
-   text, with a placeholder for that link.
+   text, with a placeholder for each distinct package name. Use distinct names for separate archives.
 
 ## Models and How They Differ
 
 ### How Models Are Run
 
-Every model runs one way, with **no output limit**. The published benchmark limited output to 192
+The runner omits the output limit unless the provider requires one. For Claude, it sends the
+model card's maximum. The published benchmark limited output to 192
 tokens, or 1,536 including reasoning for reasoning models. Those limits were a cost measure, and
 modern reasoning often needs far more.
 
@@ -316,14 +331,14 @@ Each model sets its own reasoning:
 | GPT-6 Astra † | `reasoning.effort=low` | `reasoning.effort=max` |
 | Claude Fable 5 † | thinking always on (`effort=low`) | thinking always on (`effort=max`) |
 | Claude Opus 5 | thinking disabled (`effort=low`) | adaptive thinking (`effort=max`) |
-| Claude Haiku 4.5 | thinking disabled | manual thinking, budget 192 below the maximum |
+| Claude Haiku 4.5 | thinking disabled | manual thinking, budget 192 tokens below the requested limit |
 | Gemini 3.6 Flash † | `thinkingLevel=low` | `thinkingLevel=high` |
 
 † marks a model that cannot run without reasoning enabled.
 
-Anthropic's API requires `max_tokens`, so Claude requests use the model card's maximum. Only values
-that reach the provider are recorded in a result, so `max_tokens`, `temperature` and `top_p` are
-empty where nothing was sent.
+Anthropic's API requires `max_tokens`, so new Claude requests use the model card's maximum.
+Results record the settings requested from the proxy. A blank `max_tokens`, `temperature` or
+`top_p` means the runner omitted that field. The proxy can change what reaches the provider.
 
 Regular suites use the published prompt. `hard_cot` pairs the 10 NoLiMa-Hard cases with the published
 Chain-of-Thought prompt and the model's highest reasoning setting, a combination no published row
@@ -361,8 +376,8 @@ old 192-token limit cut off were rerun, and that block keeps their original resu
 
 ### Run Conditions
 
-A provider's runs share one set of settings, so each provider is described once. The table lists what
-differs by model. Token counts are the provider's, and output counts include reasoning.
+These settings apply to the runs listed here. The table uses provider token counts, including
+reasoning in output counts.
 
 | Model | Longest regular output | Longest CoT output | CoT over 1,536 tokens | Prompt tokens above context |
 |---|---|---|---|---|

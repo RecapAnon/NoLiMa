@@ -40,7 +40,7 @@ Longer context evaluations (64K, 128K and 256K) use a reduced number of placemen
 
 #### ✨ Updates:
 
-- [2026-11-29]: Added a benchmark runner and CLIProxyAPI support, and extended the tables to 256K.
+- [2026-12-13]: Added a benchmark runner and CLIProxyAPI support, and extended the tables to 256K.
 - [2026-09-16]: Added evaluation results on Muse Glimmer 30B F16.
 - [2026-06-30]: Added evaluation results on Qwen 3.6 27B BF16.
 - [2026-06-15]: Added evaluation results on Gemma 4 31B F16.
@@ -71,7 +71,7 @@ Gemini 2.5 Pro and Gemini 2.5 Flash (w/ Thinking) results are included in the No
 
 This table presents the performance results of selected reasoning models on **NoLiMa-Hard**, a subset of the original NoLiMa needle set containing the 10 most challenging question-needle pairs from previous evaluations. 
 Scores dropping below 50% of the base score are in *italic*.
-**w/o CoT** and **w/ CoT** rows compare a model with the regular prompt and with the Chain-of-Thought prompt, scored on the last line of the answer. For models run through CLIProxyAPI, w/o CoT rows come from the regular runs, and w/ CoT rows use the model's highest reasoning setting.
+**w/o CoT** rows score the whole answer to the regular prompt. **w/ CoT** rows score only the last line of the answer to the Chain-of-Thought prompt. For models run through CLIProxyAPI, w/o CoT rows come from the regular runs, and w/ CoT rows use the model's highest reasoning setting.
 
 ### Notes and Caveats
 
@@ -103,7 +103,7 @@ pip install -r requirements.txt
 ### 2. Downloading Data
 Download the NoLiMa dataset by running:
 ```bash
-data/download_NoLiMa_data.sh
+(cd data && ./download_NoLiMa_data.sh)
 ```
 The needle set and haystack data will be downloaded to the `data` directory from our [HuggingFace Datasets 🤗](https://huggingface.co/datasets/amodaresi/NoLiMa) repository.
 
@@ -131,9 +131,9 @@ The needle set and haystack data will be downloaded to the `data` directory from
 
 ### 3C. Models Behind CLIProxyAPI
 
-Models reached through a subscription login use the benchmark runner instead of a `run_config` file. See the [benchmark runner guide](evaluation/cliproxyapi/README.md) for setup, running, packaging and adding results to the tables.
+Models reached through a subscription login or a Claude API key via CLIProxyAPI use the benchmark runner instead of a `run_config` file. See the [benchmark runner guide](evaluation/cliproxyapi/README.md) for setup, running, packaging and adding results to the tables.
 
-### 4. Common Steps for Both Approaches
+### 4. Common Steps for Approaches 3A and 3B
 
 1. **Prepare test configuration files**  
    - Add or modify configuration files in the `evaluation/run_config` directory.  
