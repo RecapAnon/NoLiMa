@@ -175,6 +175,22 @@
       "tokenizer_model": "o200k_base",
       "token_count_scale_factor": 1.0
     },
+    "gpt_6.1_terra": {
+      "display_name": "GPT-6.1 Terra",
+      "provider_family": "openai",
+      "context_window": 500000,
+      "tokenizer_type": "tiktoken",
+      "tokenizer_model": "o200k_base",
+      "token_count_scale_factor": 1.0
+    },
+    "gpt_6.2_sol": {
+      "display_name": "GPT-6.2 Sol",
+      "provider_family": "openai",
+      "context_window": 500000,
+      "tokenizer_type": "tiktoken",
+      "tokenizer_model": "o200k_base",
+      "token_count_scale_factor": 1.0
+    },
     "claude_fable_5": {
       "display_name": "Claude Fable 5",
       "provider_family": "anthropic",
@@ -240,6 +256,22 @@
         "client_alias": "nolima-codex-gpt-6-astra",
         "provider_route": "gpt-6-astra",
         "control_profile": "openai_low_max"
+      },
+      "gpt_6.1_terra": {
+        "transport_template": "cliproxy_openai",
+        "binding_id": "cliproxy.gpt_6.1_terra.v1",
+        "client_alias": "nolima-codex-gpt-6.1-terra",
+        "provider_route": "gpt-6.1-terra",
+        "control_profile": "openai_low_max",
+        "default_selectable": false
+      },
+      "gpt_6.2_sol": {
+        "transport_template": "cliproxy_openai",
+        "binding_id": "cliproxy.gpt_6.2_sol.v1",
+        "client_alias": "nolima-codex-gpt-6.2-sol",
+        "provider_route": "gpt-6.2-sol",
+        "control_profile": "openai_low_max",
+        "default_selectable": false
       },
       "claude_fable_5": {
         "transport_template": "cliproxy_anthropic",

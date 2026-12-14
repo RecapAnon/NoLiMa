@@ -473,7 +473,10 @@ def partial_path(path: Path) -> Path:
 def resolve_selection(args) -> tuple[list[str], list[str], dict[str, tuple[int, ...]]]:
     errors = []
     models = (
-        [name for name, spec in MODEL_VARIANTS.items() if not spec.get("retired")]
+        [
+            name for name, spec in MODEL_VARIANTS.items()
+            if not spec.get("retired") and spec.get("default_selectable", True)
+        ]
         if args.models == ["all"]
         else list(dict.fromkeys(args.models))
     )
@@ -2051,6 +2054,7 @@ def print_catalog() -> None:
             f"context={spec['context_window']:,} / "
             f"{spec['model']} -> {spec['provider_route']}"
             + (" / retired" if spec.get("retired") else "")
+            + (" / explicit selection only" if not spec.get("default_selectable", True) else "")
         )
 
 

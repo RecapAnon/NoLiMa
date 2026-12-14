@@ -36,6 +36,11 @@ python -m cliproxyapi.run_benchmark run \
 `plan` makes no provider requests. `run` needs `--yes`, so a subscription-impacting launch is never
 accidental. Use `status`, `validate` and `summarize` with the same selectors.
 
+Select GPT-6.1 Terra and GPT-6.2 Sol explicitly with `--models gpt_6.1_terra gpt_6.2_sol`
+or pass either ID alone. Both use the Codex subscription route and are excluded from
+`--models all`. If you already have a proxy configuration, copy their Codex aliases and
+both reasoning rules from [the example](cliproxy.example.yaml) before running `doctor`.
+
 `--suites` takes `full_regular`, `hard_regular`, `hard_cot` or `all`. `--lengths` takes `base`,
 `standard_chart` (through 32K), `chart` (through 256K), or explicit lengths from `250` to `256k`.
 `standard_chart` and `chart` stop at each model's context window, and an explicit length a selected
@@ -329,6 +334,8 @@ Each model sets its own reasoning:
 | --- | --- | --- |
 | GPT-5.6 Sol, Terra, Luna | `reasoning.effort=none` | `reasoning.effort=max` |
 | GPT-6 Astra † | `reasoning.effort=low` | `reasoning.effort=max` |
+| GPT-6.1 Terra † | `reasoning.effort=low` | `reasoning.effort=max` |
+| GPT-6.2 Sol † | `reasoning.effort=low` | `reasoning.effort=max` |
 | Claude Fable 5 † | thinking always on (`effort=low`) | thinking always on (`effort=max`) |
 | Claude Opus 5 | thinking disabled (`effort=low`) | adaptive thinking (`effort=max`) |
 | Claude Haiku 4.5 | thinking disabled | manual thinking, budget 192 tokens below the requested limit |

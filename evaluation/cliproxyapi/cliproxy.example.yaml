@@ -96,10 +96,34 @@ requests:
             headers:
               X-NoLiMa-Transport: "benchmark-v1"
               X-NoLiMa-Reasoning-Effort: "low"
+          - name: "nolima-codex-gpt-6.1-terra"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "low"
+          - name: "nolima-codex-gpt-6.2-sol"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "low"
         params:
           "reasoning.effort": "low"
       - models:
           - name: "nolima-codex-gpt-6-astra"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "max"
+          - name: "nolima-codex-gpt-6.1-terra"
+            protocol: "codex"
+            from-protocol: "responses"
+            headers:
+              X-NoLiMa-Transport: "benchmark-v1"
+              X-NoLiMa-Reasoning-Effort: "max"
+          - name: "nolima-codex-gpt-6.2-sol"
             protocol: "codex"
             from-protocol: "responses"
             headers:
@@ -126,6 +150,10 @@ oauth:
       alias: nolima-codex-gpt-5.6-luna
     - name: gpt-6-astra
       alias: nolima-codex-gpt-6-astra
+    - name: gpt-6.1-terra
+      alias: nolima-codex-gpt-6.1-terra
+    - name: gpt-6.2-sol
+      alias: nolima-codex-gpt-6.2-sol
     claude:
     - name: claude-fable-5
       alias: nolima-claude-fable-5

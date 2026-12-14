@@ -303,17 +303,21 @@ class BenchmarkRunnerTests(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(RuntimeError, message):
                 load(mutate)
 
-    def test_gpt6_astra_uses_supported_minimum_and_maximum_reasoning(self):
-        spec = runner.MODEL_VARIANTS["gpt_6_astra"]
-        self.assertEqual(spec["provider_route"], "gpt-6-astra")
-        self.assertEqual(spec["model"], "nolima-codex-gpt-6-astra")
-        self.assertEqual(spec["context_window"], 1_050_000)
-        self.assertIsNone(spec.get("max_output_tokens"))
-        self.assertEqual(spec["reasoning_policy"]["regular"]["effort"], "low")
-        self.assertFalse(
-            spec["reasoning_policy"]["regular"]["reasoning_disable_supported"]
-        )
-        self.assertEqual(spec["reasoning_policy"]["cot"]["effort"], "max")
+    def test_gpt6_routes_use_supported_minimum_and_maximum_reasoning(self):
+        for model, route, window in (
+            ("gpt_6_astra", "gpt-6-astra", 1_050_000),
+            ("gpt_6.1_terra", "gpt-6.1-terra", 500_000),
+            ("gpt_6.2_sol", "gpt-6.2-sol", 500_000),
+        ):
+            with self.subTest(model=model):
+                spec = runner.MODEL_VARIANTS[model]
+                self.assertEqual(spec["provider_route"], route)
+                self.assertEqual(spec["model"], f"nolima-codex-{route}")
+                self.assertEqual(spec["context_window"], window)
+                self.assertIsNone(spec.get("max_output_tokens"))
+                self.assertEqual(spec["reasoning_policy"]["regular"]["effort"], "low")
+                self.assertFalse(spec["reasoning_policy"]["regular"]["reasoning_disable_supported"])
+                self.assertEqual(spec["reasoning_policy"]["cot"]["effort"], "max")
 
     def test_regular_hard_subset_is_deduplicated(self):
         args = self.selection(
@@ -326,18 +330,16 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertEqual(len(jobs), 6)
         self.assertFalse(any(job["suite"] == "hard_regular" for job in jobs))
 
-    def test_all_models_leaves_out_a_retired_model(self):
+    def test_all_models_leaves_out_retired_and_explicit_only_models(self):
+        explicit = ["gemini_3.6_flash", "gpt_6.1_terra", "gpt_6.2_sol"]
         models, _suites, _lengths = runner.resolve_selection(
             self.selection(["all"], ["full_regular"], ["250"])
         )
-        self.assertEqual(set(models), {
-            name for name, spec in runner.MODEL_VARIANTS.items() if not spec.get("retired")
-        })
-        self.assertNotIn("gemini_3.6_flash", models)
+        self.assertEqual(set(models), set(runner.MODEL_VARIANTS) - set(explicit))
         models, _suites, _lengths = runner.resolve_selection(
-            self.selection(["gemini_3.6_flash"], ["full_regular"], ["250"])
+            self.selection(explicit, ["full_regular"], ["250"])
         )
-        self.assertEqual(models, ["gemini_3.6_flash"])
+        self.assertEqual(models, explicit)
 
     def test_opus_5_uses_its_cliproxy_alias(self):
         opus = runner.MODEL_VARIANTS["claude_opus_5"]
