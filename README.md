@@ -42,7 +42,7 @@ Longer context evaluations (64K, 128K and 256K) use a reduced number of placemen
 #### ✨ Updates:
 
 - [2026-12-13]: Added a benchmark runner and CLIProxyAPI support, and extended the tables to 256K.
-- [2026-12-15]: Added evaluation results on GPT-5.6 Sol.
+- [2026-12-19]: Added evaluation results on GPT-5.6 Sol.
 - [2026-09-16]: Added evaluation results on Muse Glimmer 30B F16.
 - [2026-06-30]: Added evaluation results on Qwen 3.6 27B BF16.
 - [2026-06-15]: Added evaluation results on Gemma 4 31B F16.
