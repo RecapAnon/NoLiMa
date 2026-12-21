@@ -33,6 +33,7 @@ This repository contains the code and data associated with our ICML 2025 paper, 
 | Gemma 4 31B F16 🆕  | 256K          | 4K              | 79.0 (67.2)             | <ins>77.9</ins> | <ins>74.3</ins> | <ins>68.9</ins> | 61.4 | -- | -- | -- | -- | -- |
 | Qwen 3.6 27B BF16 🆕| 256K          | 2K              | 86.1 (73.2)             | <ins>78.1</ins> | <ins>75.9</ins> | 70.4 | 64.5 | 54.7 | *43.4* | -- | -- | -- |
 | Muse Glimmer 30B F16 🆕| 128K          | 4K              | 93.2 (79.2)             | <ins>90.3</ins> | <ins>88.3</ins> | <ins>81.2</ins> | 67.2 | 54.9 | *40.5* | -- | -- | -- |
+| Claude Haiku 4.5 🆕 | 200K | <1K | 88.6 (75.3) | 72.9 | 66.0 | 57.0 | 47.1 | *41.9* | *33.1* | -- | -- | -- |
 | GPT-5.6 Terra 🆕 | 1.05M | 4K | 98.3 (83.6) | <ins>96.7</ins> | <ins>94.6</ins> | <ins>90.2</ins> | 78.9 | 71.8 | 63.5 | -- | -- | -- |
 | GPT-5.6 Sol 🆕 | 1.05M | 32K | 99.1 (84.2) | <ins>97.7</ins> | <ins>97.2</ins> | <ins>97.2</ins> | <ins>93.0</ins> | <ins>90.9</ins> | <ins>85.2</ins> | 82.4 | -- | -- |
 | GPT-5.6 Luna 🆕 | 1.05M | 4K | 96.8 (82.3) | <ins>93.1</ins> | <ins>93.5</ins> | <ins>87.9</ins> | 78.3 | 68.5 | 60.8 | -- | -- | -- |
@@ -43,6 +44,7 @@ Longer context evaluations (64K, 128K and 256K) use a reduced number of placemen
 
 #### ✨ Updates:
 
+- [2026-12-20]: Added evaluation results on Claude Haiku 4.5.
 - [2026-12-13]: Added a benchmark runner and CLIProxyAPI support, and extended the tables to 256K.
 - [2026-12-19]: Added evaluation results on GPT-5.6 Terra.
 - [2026-12-19]: Added evaluation results on GPT-5.6 Sol.
@@ -65,6 +67,9 @@ Gemini 2.5 Pro and Gemini 2.5 Flash (w/ Thinking) results are included in the No
 | **Llama 3.3 70B**     |           |     |     |     |     |     |     |     |
 | - w/o CoT            | 98.3       | 55.5 | *37.2* | *16.7* | *8.9* | -- | -- | -- |
 | - w/ CoT             | 97.1       | 73.0 | 51.2 | *31.8* | *10.1* | -- | -- | -- |
+| **Claude Haiku 4.5** 🆕 |     |     |     |     |     |     |     |     |
+| - w/o CoT | 71.2 | *14.0* | *8.1* | *6.7* | *3.8* | -- | -- | -- |
+| - w/ CoT | 97.0 | 56.4 | *35.8* | *21.9* | *10.9* | -- | -- | -- |
 | **GPT-5.6 Terra** 🆕 |     |     |     |     |     |     |     |     |
 | - w/o CoT | 97.5 | 71.5 | *45.7* | *38.0* | *29.6* | -- | -- | -- |
 | - w/ CoT | 100.0 | 99.6 | 99.4 | 97.7 | 93.6 | 84.5 | 74.2 | -- |
@@ -93,15 +98,15 @@ Scores dropping below 50% of the base score are in *italic*.
 Models evaluated through [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) use the needle sets, haystacks, prompts and scoring of the tables above, but their runs differ from the published protocol in several ways. Keep these in mind when comparing them with other rows:
 
 - **Login:** these runs use a subscription login through a local proxy, not the provider's API. Request handling and limits belong to that login, so results may differ from the API.
-- **Cloak:** CLIProxyAPI's cloak adds the Claude Code client identity and can rewrite the benchmark's system instructions. Rows from runs with it on are marked `(cloak on)`.
+- **Cloak:** CLIProxyAPI's cloak adds the Claude Code client identity and can rewrite the benchmark's system instructions. Rows from runs with it on are marked `(cloak on)`. Claude Haiku 4.5's cloak-off setting is inferred from its historical proxy default and token counts: its outbound requests were not captured, but prompts of about 360 tokens at length 250 leave no room for the Claude Code instructions the cloak added on its release.
 - **Reasoning:** their main table and w/o CoT rows come from runs with reasoning turned off, except models marked †, which use their lowest setting. Their w/ CoT rows use the model's highest reasoning setting.
-- **Output limits:** these runs set no output limit, or the model's maximum where the provider requires one. The benchmark's default is 192 generated tokens, or 1,536 including reasoning for reasoning models, and the published rows use it. Their w/ CoT rows also combine the Chain-of-Thought prompt with the model's highest reasoning setting, which no published row did, so compare those rows with care. [Run Conditions](evaluation/cliproxyapi/README.md#run-conditions) shows how many answers went past 1,536 tokens.
-- **Sampling:** these runs send `temperature` and `top_p` only where the model accepts them and the route carries them. Newer Claude models reject non-default values, and the Codex and Antigravity routes do not carry them, so most models use their provider's default, not the greedy setting of the published rows. Repeat runs can differ, so small gaps between rows are not meaningful.
-- **Context overshoot:** these prompts run over their column heading. The question and instructions add about 90 tokens at every length, and GPT prompts report about 300 more tokens of unexplained overhead.
+- **Output limits:** these runs set no output limit, or the model's maximum where the provider requires one. Claude Haiku 4.5 is the exception: its regular runs kept the 192-token limit, with the 8 answers it cut off rerun at the model's 64,000-token maximum, and its w/ CoT runs had a 32,768-token limit that no answer reached. The benchmark's default is 192 generated tokens, or 1,536 including reasoning for reasoning models, and the published rows use it. Their w/ CoT rows also combine the Chain-of-Thought prompt with the model's highest reasoning setting, which no published row did, so compare those rows with care. [Run Conditions](evaluation/cliproxyapi/README.md#run-conditions) shows how many answers went past 1,536 tokens.
+- **Sampling:** only Claude Haiku 4.5's regular runs request `temperature` 0 and `top_p` 1. The settings forwarded by the proxy were not independently verified. Newer Claude models reject non-default values, and the Codex and Antigravity routes do not carry them, so every other model uses its provider's default, not the greedy setting of the published rows. Repeat runs can differ, so small gaps between rows are not meaningful.
+- **Context overshoot:** these prompts run over their column heading. The question and instructions add about 90 tokens at every length, and GPT prompts report about 300 more tokens of unexplained overhead. Claude Haiku 4.5 also counts about 3% more tokens than the public tokenizer used to cut its context.
 - **Seeds:** this harness numbers the books in sorted order, and earlier runs used directory-listing order. A book's seed can therefore differ from earlier runs, which changes the character names and distractor positions it draws. The needle sets and scoring do not change.
 - **Model versions:** most of these models are requested by a name with no dated snapshot, and a run can span months, so a provider could change a model partway through. Result files cannot rule this out.
 - **Proxy releases:** results were collected across several CLIProxyAPI releases, and most result files record their own.
-- **Needle rejection:** a model can decide the needle sentence was inserted into the text, or is a prompt injection, and decline to use it. The benchmark scores an answer as correct when its scored part, the whole answer for regular prompts and the last line for Chain-of-Thought, contains the character's name, so a rejection that names the character there still counts as correct.
+- **Needle rejection:** a model can decide the needle sentence was inserted into the text, or is a prompt injection, and decline to use it. The benchmark scores an answer as correct when its scored part, the whole answer for regular prompts and the last line for Chain-of-Thought, contains the character's name, so a rejection that names the character there still counts as correct. In these runs only Claude models did this, mostly at short lengths, and [Run Conditions](evaluation/cliproxyapi/README.md#run-conditions) gives the counts.
 
 
 ## Model Evaluation Instructions
