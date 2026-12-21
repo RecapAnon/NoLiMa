@@ -390,6 +390,7 @@ reasoning in output counts.
 
 | Model | Longest regular output | Longest CoT output | CoT over 1,536 tokens | Prompt tokens above context |
 |---|---|---|---|---|
+| GPT-5.6 Terra | 18 | 39,855 | 38.4% | Median +391 regular, +430 CoT; 103 CoT placements rerun |
 | GPT-5.6 Sol | 20 | 26,982 | 7.0% | Median +391 regular, +430 CoT; 2 regular placements rerun |
 
 ## Caveats
