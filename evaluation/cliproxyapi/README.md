@@ -386,8 +386,11 @@ old 192-token limit cut off were rerun, and that block keeps their original resu
 These settings apply to the runs listed here. The table uses provider token counts, including
 reasoning in output counts.
 
+- **GPT-5.6, Codex subscription login:** regular runs use `reasoning.effort=none` and reported no reasoning tokens, and CoT runs use `reasoning.effort=max`. The runner omits the output limit, `temperature` and `top_p`. The model cards list a 1,050,000-token context window, 922,000 maximum input, and higher prices above 272K input. CLIProxyAPI's catalog lists 372K for this login, and no run here went past 256K. The provider reports a median of 391 prompt tokens above the context length on regular runs, where the benchmark adds about 85, so roughly 300 are unexplained. CoT runs report a median of 430. Placements that first reported prompts more than 1,000 tokens above their context were rerun on CLIProxyAPI v8.0.48 and came back at the normal size. The cause is unknown, and each result file keeps the original.
+
 | Model | Longest regular output | Longest CoT output | CoT over 1,536 tokens | Prompt tokens above context |
 |---|---|---|---|---|
+| GPT-5.6 Sol | 20 | 26,982 | 7.0% | Median +391 regular, +430 CoT; 2 regular placements rerun |
 
 ## Caveats
 

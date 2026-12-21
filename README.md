@@ -33,6 +33,7 @@ This repository contains the code and data associated with our ICML 2025 paper, 
 | Gemma 4 31B F16 🆕  | 256K          | 4K              | 79.0 (67.2)             | <ins>77.9</ins> | <ins>74.3</ins> | <ins>68.9</ins> | 61.4 | -- | -- | -- | -- | -- |
 | Qwen 3.6 27B BF16 🆕| 256K          | 2K              | 86.1 (73.2)             | <ins>78.1</ins> | <ins>75.9</ins> | 70.4 | 64.5 | 54.7 | *43.4* | -- | -- | -- |
 | Muse Glimmer 30B F16 🆕| 128K          | 4K              | 93.2 (79.2)             | <ins>90.3</ins> | <ins>88.3</ins> | <ins>81.2</ins> | 67.2 | 54.9 | *40.5* | -- | -- | -- |
+| GPT-5.6 Sol 🆕 | 1.05M | 32K | 99.1 (84.2) | <ins>97.7</ins> | <ins>97.2</ins> | <ins>97.2</ins> | <ins>93.0</ins> | <ins>90.9</ins> | <ins>85.2</ins> | 82.4 | -- | -- |
 
 This table presents the performance results of selected models on NOLIMA tests. The **base score** represents a model’s accuracy on the task at short contexts (250, 500, and 1K) and serves as a controlled reference to measure performance degradation at longer contexts. 
 The **effective length** is defined as the longest context where a model maintains at least 85% of its base score. Scores above this threshold are <ins>underlined</ins>, while scores dropping below 50% of the base score are *italicized*.
@@ -41,6 +42,7 @@ Longer context evaluations (64K, 128K and 256K) use a reduced number of placemen
 #### ✨ Updates:
 
 - [2026-12-13]: Added a benchmark runner and CLIProxyAPI support, and extended the tables to 256K.
+- [2026-12-19]: Added evaluation results on GPT-5.6 Sol.
 - [2026-09-16]: Added evaluation results on Muse Glimmer 30B F16.
 - [2026-06-30]: Added evaluation results on Qwen 3.6 27B BF16.
 - [2026-06-15]: Added evaluation results on Gemma 4 31B F16.
@@ -59,6 +61,9 @@ Gemini 2.5 Pro and Gemini 2.5 Flash (w/ Thinking) results are included in the No
 | **Llama 3.3 70B**     |           |     |     |     |     |     |     |     |
 | - w/o CoT            | 98.3       | 55.5 | *37.2* | *16.7* | *8.9* | -- | -- | -- |
 | - w/ CoT             | 97.1       | 73.0 | 51.2 | *31.8* | *10.1* | -- | -- | -- |
+| **GPT-5.6 Sol** 🆕 |     |     |     |     |     |     |     |     |
+| - w/o CoT | 98.8 | 93.1 | 82.6 | 73.7 | 64.8 | 61.1 | -- | -- |
+| - w/ CoT | 100.0 | 99.9 | 99.8 | 99.8 | 99.1 | 97.3 | 94.0 | 80.7 |
 | **Reasoning Models**  |           |     |     |     |     |     |     |     |
 | GPT-o3 🆕               | 100.0      | 94.4 | 86.2 | 74.9 | 58.5 | -- | -- | -- |
 | Gemini 2.5 Pro 🆕    | 99.1       | 73.9 | 63.0 | 58.6 | 58.6 | -- | -- | -- |
@@ -80,9 +85,9 @@ Models evaluated through [CLIProxyAPI](https://github.com/router-for-me/CLIProxy
 - **Login:** these runs use a subscription login through a local proxy, not the provider's API. Request handling and limits belong to that login, so results may differ from the API.
 - **Cloak:** CLIProxyAPI's cloak adds the Claude Code client identity and can rewrite the benchmark's system instructions. Rows from runs with it on are marked `(cloak on)`.
 - **Reasoning:** their main table and w/o CoT rows come from runs with reasoning turned off, except models marked †, which use their lowest setting. Their w/ CoT rows use the model's highest reasoning setting.
-- **Output limits:** these runs set no output limit, or the model's maximum where the provider requires one. The benchmark's default is 192 generated tokens, or 1,536 including reasoning for reasoning models, and the published rows use it. Their w/ CoT rows also combine the Chain-of-Thought prompt with the model's highest reasoning setting, which no published row did, so compare those rows with care.
+- **Output limits:** these runs set no output limit, or the model's maximum where the provider requires one. The benchmark's default is 192 generated tokens, or 1,536 including reasoning for reasoning models, and the published rows use it. Their w/ CoT rows also combine the Chain-of-Thought prompt with the model's highest reasoning setting, which no published row did, so compare those rows with care. [Run Conditions](evaluation/cliproxyapi/README.md#run-conditions) shows how many answers went past 1,536 tokens.
 - **Sampling:** these runs send `temperature` and `top_p` only where the model accepts them and the route carries them. Newer Claude models reject non-default values, and the Codex and Antigravity routes do not carry them, so most models use their provider's default, not the greedy setting of the published rows. Repeat runs can differ, so small gaps between rows are not meaningful.
-- **Context overshoot:** these prompts run over their column heading. The question and instructions add about 90 tokens at every length.
+- **Context overshoot:** these prompts run over their column heading. The question and instructions add about 90 tokens at every length, and GPT prompts report about 300 more tokens of unexplained overhead.
 - **Seeds:** this harness numbers the books in sorted order, and earlier runs used directory-listing order. A book's seed can therefore differ from earlier runs, which changes the character names and distractor positions it draws. The needle sets and scoring do not change.
 - **Model versions:** most of these models are requested by a name with no dated snapshot, and a run can span months, so a provider could change a model partway through. Result files cannot rule this out.
 - **Proxy releases:** results were collected across several CLIProxyAPI releases, and most result files record their own.
